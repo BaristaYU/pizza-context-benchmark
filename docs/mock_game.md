@@ -74,14 +74,15 @@ kitchen.call("place_toppings", {
 [올리브 피자 예시 계획](../examples/mock_game_olive.json)은 소스·치즈, 가이드 격자의 올리브 16개, 오븐 1회, 6조각, 포장까지 포함합니다.
 
 ```powershell
-python -m pizzabench.game --headless --plan examples/mock_game_olive.json --output game_result.json
+New-Item -ItemType Directory -Force ../pizza-benchmark-results | Out-Null
+python -m pizzabench.game --headless --plan examples/mock_game_olive.json --output ../pizza-benchmark-results/game_result.json
 ```
 
 도구와 인수, 조작 단위가 이전 `place(count, region)` 재생기와 다르므로 이 버전의 좌표 기반 계획을 사용합니다.
 
 ## 실행 기록과 재현
 
-모델 실행의 기록은 `results/`에 자동으로 저장됩니다([모델 실행 안내](model_runs.md)).
+모델 실행 기록은 컴퓨터별로 지정한 결과 디렉터리에 자동으로 저장됩니다. [결과 디렉터리](model_runs.md#실행-결과-디렉터리)
 
 토핑 좌표, 소스와 치즈를 칠한 격자 칸, 커팅 각도, 재고, 재료 취소 이력을 내부 State에 보존합니다. CLI와 모델에게는 격자 대신 영역별 도포 비율을 담은 공개용 S를 돌려줍니다([모델 실행 안내](model_runs.md)). 다음처럼 같은 중간 상태에서 이어서 실행할 수 있습니다.
 

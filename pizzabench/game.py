@@ -11,7 +11,7 @@ from .environment import ToolError
 from .execution_eval import assess_execution, validate_plan
 from .game_orders import load_orders
 from .game_render import INGREDIENTS, pizza as draw_pizza
-from .kitchen import BRUSH_RADIUS, COATING_GRID, Kitchen, cut_angle, painted_cells
+from .kitchen import BRUSH_RADIUS, COATING_GRID, Kitchen, cut_angle, painted_cells, require_current_environment
 
 
 BG = "#f3eddf"
@@ -22,7 +22,7 @@ PAPER = "#fffaf0"
 RED = "#b45440"
 FONT = "Malgun Gothic"
 ENGLISH100 = Path(__file__).resolve().parents[1] / "data" / "english100" / "benchmark_cases.jsonl"
-TOPPING_SPACING = 0.15  # pizza radii between pieces placed by one drag
+TOPPING_SPACING = 0.15
 LOCATIONS = {"preparation": "준비대", "queued": "오븐 대기", "baking": "굽는 중",
              "oven_ready": "굽기 완료", "cutting": "커팅대", "submitted": "포장 완료"}
 
@@ -37,9 +37,10 @@ class GameSession:
         self.reset()
 
     def reset(self):
+        require_current_environment(self.order)
         state = self.order.get("state")
-        if state is not None and (state.get("environment_version") or self.order.get("environment_version") not in (None,"0.2")):
-            self.kitchen = Kitchen.from_state(deepcopy(self.order["state"]))
+        if state is not None:
+            self.kitchen = Kitchen.from_state(deepcopy(state))
             self.oven_seconds = self.kitchen.oven_seconds
         else:
             self.kitchen = Kitchen(oven_seconds=self.oven_seconds)
@@ -103,7 +104,8 @@ def run_plan(order, plan, *, oven_seconds=6):
 class GameWindow:
     PAPER, INK, MUTED, GREEN, RED, FONT = PAPER, INK, MUTED, GREEN, RED, FONT
 
-    def __init__(self, root, orders, case_id="practice_olive", *, oven_seconds=6, data_path=None, key_file=None):
+    def __init__(self, root, orders, case_id="practice_olive", *, oven_seconds=6, data_path=None, key_file=None,
+                 play_only=False):
         import tkinter as tk
         from tkinter import ttk
 
@@ -132,9 +134,12 @@ class GameWindow:
         top.pack(fill="x")
         tk.Label(top, text="Pizza Context Benchmark", bg=GREEN, fg="#fff9e9",
                  font=(FONT, 11, "bold")).pack(side="left")
-        from .game_panels import Panels
-        from .credentials import KEY_FILE
-        self.panels = Panels(self, root, data_path=data_path, key_file=key_file or KEY_FILE)
+        self.order_var = tk.StringVar(master=root)
+        self.panels = None
+        if not play_only:
+            from .game_panels import Panels
+            from .credentials import KEY_FILE
+            self.panels = Panels(self, root, data_path=data_path, key_file=key_file or KEY_FILE)
 
         customer = tk.Frame(root, bg=PAPER, padx=20, pady=12)
         customer.pack(fill="x", padx=18, pady=(8, 8))
@@ -148,7 +153,8 @@ class GameWindow:
         self.avatar.create_arc(2, 46, 61, 99, start=0, extent=180, fill="#8eab90", outline="")
         speech = tk.Frame(customer, bg=PAPER)
         speech.pack(side="left", fill="both", expand=True)
-        tk.Label(speech, text="손님의 주문", bg=PAPER, fg=MUTED, font=(FONT, 9, "bold")).pack(anchor="w")
+        tk.Label(speech, text="제작 지시" if play_only else "손님의 주문", bg=PAPER, fg=MUTED,
+                 font=(FONT, 9, "bold")).pack(anchor="w")
         self.order_label = tk.Label(speech, bg=PAPER, fg=INK, font=(FONT, 12),
                                     wraplength=900, justify="left", anchor="w")
         self.order_label.pack(fill="x", pady=4)
@@ -157,8 +163,9 @@ class GameWindow:
         tk.Label(speech, textvariable=self.clarification_var, bg=PAPER, fg=GREEN,
                  font=(FONT, 10), wraplength=900, justify="left").pack(anchor="w")
         self.clarify_button = self.button(customer, "네?", self.clarify, bg="#eee4cf", fg=INK, width=7)
-        self.clarify_button.pack(side="right", padx=(12, 0))
-        self.button(customer, "메뉴판", self.show_menu, bg="#eee4cf", fg=INK, width=7).pack(side="right", padx=(12, 0))
+        if not play_only:
+            self.clarify_button.pack(side="right", padx=(12, 0))
+            self.button(customer, "메뉴판", self.show_menu, bg="#eee4cf", fg=INK, width=7).pack(side="right", padx=(12, 0))
 
 
         body = tk.Frame(root, bg=BG)
@@ -192,6 +199,7 @@ class GameWindow:
         scroller = tk.Frame(left, bg=PAPER)
         scroller.pack(fill="both", expand=True)
         topping_canvas = tk.Canvas(scroller, bg=PAPER, highlightthickness=0, width=160)
+        self.topping_canvas = topping_canvas
         topping_scroll = ttk.Scrollbar(scroller, orient="vertical", command=topping_canvas.yview)
         topping_canvas.configure(yscrollcommand=topping_scroll.set)
         topping_scroll.pack(side="right", fill="y")
@@ -234,6 +242,7 @@ class GameWindow:
         delivery = tk.Frame(right_panel, bg=PAPER, padx=12, pady=9)
         delivery.pack(side="bottom", fill="x")
         actions_canvas = tk.Canvas(right_panel, bg=PAPER, highlightthickness=0, width=190)
+        self.actions_canvas = actions_canvas
         actions_scroll = ttk.Scrollbar(right_panel, orient="vertical", command=actions_canvas.yview)
         actions_canvas.configure(yscrollcommand=actions_scroll.set)
         actions_scroll.pack(side="right", fill="y")
@@ -299,7 +308,8 @@ class GameWindow:
         self.session = GameSession(self.orders[case_id], oven_seconds=self.oven_seconds)
         self.order_var.set(self.orders[case_id]["label"])
         self.reset()
-        self.panels.case_changed()
+        if self.panels is not None:
+            self.panels.case_changed()
 
     def reset(self):
         self.session.reset()
@@ -312,7 +322,6 @@ class GameWindow:
         self.clarification_var.set("")
         self.result_var.set("")
         self.order_label.configure(text=self.session.order["question"]["order_text"])
-        # Whether a clarification exists is learned by asking, as with the CLI clarify tool.
         self.clarify_button.configure(state="normal")
         self.status_var.set("")
         self.refresh()
@@ -398,7 +407,6 @@ class GameWindow:
         self.refresh()
 
     def error(self, exc):
-        # The same error text a CLI client receives for this call.
         self.status_var.set("할 수 없는 동작: " + str(exc))
 
     def act(self, tool, **args):
@@ -595,16 +603,21 @@ class GameWindow:
             return
         try:
             self.session.finish()
-            self.show_outcome(self.session.evaluation)
+            if self.panels is None:
+                self.result_var.set("주문 전달 완료")
+            else:
+                self.show_outcome(self.session.evaluation)
             self.status_var.set("")
-            self.panels.record_human(self.session.report())
+            if self.panels is not None:
+                self.panels.record_human(self.session.report())
             self.refresh()
         except ToolError as exc:
             self.error(exc)
 
     def close(self):
         self.closed = True
-        self.panels.stop.set()
+        if self.panels is not None:
+            self.panels.close()
         if self.timer is not None:
             self.root.after_cancel(self.timer)
             self.timer = None

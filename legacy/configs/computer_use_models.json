@@ -1,0 +1,24 @@
+{
+  "notice": "로컬 Computer Use 모델을 검토할 때 작성한 후보 목록이다. 점수는 당시 모델 카드의 자체 측정값이다.",
+  "Qwen/Qwen3.8-27B": {
+    "osworld_verified": 84.3,
+    "license": "apache-2.0",
+    "action_format": "모델 카드에서 확인하지 못함"
+  },
+  "Hcompany/Holo4-27B": {
+    "osworld": 85.2,
+    "license": "CC BY-NC 4.0 (비상업용)",
+    "action_format": "모델 카드에서 확인하지 못함",
+    "note": "FP8, NVFP4 가중치 있음"
+  },
+  "xlangai/OpenCUA-7B": {
+    "osworld_verified": 27.9,
+    "license": "MIT",
+    "action_format": "pyautogui 코드, 리사이즈된 이미지 기준 절대 픽셀"
+  },
+  "ByteDance-Seed/UI-TARS-1.5-7B": {
+    "osworld": 27.5,
+    "license": "apache-2.0",
+    "action_format": "모델 카드에서 확인하지 못함"
+  }
+}

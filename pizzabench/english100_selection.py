@@ -20,8 +20,6 @@ QUOTAS = {"하": 33, "중": 33, "상": 34}
 SUPPORTED_CUTS = {None, 0, 2, 4, 8, 18}
 EDITORIAL_NOTE = re.compile(r"bugged|impossible|refund|advised|suggested|dismiss|reward|regular dough", re.I)
 WORDS = {"two": 2, "four": 4, "eight": 8, "eighteen": 18}
-# Orders whose wiki recipe disagrees with the menu or with the order itself, found by
-# comparing the recipe with the A that the order's L leads to. Keys are "entry:order".
 EXCLUDED = {
     "665:0": "the vegetarian pizza lacks pumpkin, which the wiki's Vegetarian includes elsewhere",
     "512:0": "seafood lacks scallop",
@@ -109,7 +107,6 @@ def select(pool, quotas=QUOTAS, seed=SEED, dropped=()):
     shuffled = list(pool)
     random.Random(seed).shuffle(shuffled)
     chosen, used, reserves = {t: [] for t in quotas}, set(), {t: [] for t in quotas}
-    # Excluded orders stay in the shuffle so that excluding one does not reorder the rest.
     for item in shuffled:
         if item["entry"] in used or item["key"] in skip:
             continue

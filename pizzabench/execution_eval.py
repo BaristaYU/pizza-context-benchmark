@@ -37,7 +37,6 @@ def plan_adherence(reference_plan, trace):
     wanted = [deepcopy(a) for a in reference_plan if a["tool"] not in OBSERVATION_TOOLS]
     actual = [{"tool": r["tool"], "args": deepcopy(r["args"])} for r in trace
               if r.get("ok") is True and r["tool"] not in OBSERVATION_TOOLS]
-    # LCS preserves order and identifies missing and extra production actions.
     lengths = [[0] * (len(actual) + 1) for _ in range(len(wanted) + 1)]
     for i in range(len(wanted) - 1, -1, -1):
         for j in range(len(actual) - 1, -1, -1):

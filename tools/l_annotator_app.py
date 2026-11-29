@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """피자 주문서(L) 작성 도구.
 
 Python만 설치되어 있으면 추가 설치 없이 실행됩니다(tkinter만 사용). 배포용 파일은
@@ -14,14 +13,18 @@ import sys
 from copy import deepcopy
 from datetime import datetime
 
-EMBEDDED = None  # 배포 파일을 만들 때 문항지와 문항으로 채워진다.
+EMBEDDED = None
 
 FONT = "Malgun Gothic"
 BG, PAPER, INK, MUTED, GREEN, ORANGE = "#f3eddf", "#fffaf0", "#332c25", "#827463", "#3e6553", "#b5652d"
 DIFFICULTIES = ("하", "중", "상")
-NOT_CHOSEN = "\x00"  # Tk shows a radio button whose value matches its tristate value as half-selected.
+NOT_CHOSEN = "\x00"
 AUTOSAVE_MS = 30000
 STAGES = (("initial", "① 첫 말만 들었을 때 이해 난이도"), ("clarified", "② 다시 들은 뒤 이해 난이도"))
+RESULT_FORMAT = "l-annotation-v3"
+EARLIER_NOTICE = ("이전 버전 결과 %s는 읽거나 바꾸지 않았습니다. 하던 작업은 원래 도구에서 이어서 하세요. "
+                  "이 도구의 답은 %s에 따로 저장합니다.")
+REPLACED_NOTICE = "이 번호의 주문이 바뀌었습니다. 새로 작성해 주세요. 이전 답은 결과 파일에 따로 보관했습니다."
 
 
 def here():
@@ -51,35 +54,70 @@ def now():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def read_saved(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
 class Results:
     """One JSON file per annotator; written whole each time so it never half-saves."""
 
     def __init__(self, folder, name, data):
         self.path = os.path.join(folder, "L_결과_%s.json" % name)
         self.name, self.data = name, data
-        self.answers, self.drafts = {}, {}
-        if os.path.exists(self.path):
-            with open(self.path, encoding="utf-8") as handle:
-                saved = json.load(handle)
-            self.answers, self.drafts = saved.get("answers", {}), saved.get("drafts", {})
+        self.fingerprints = {q["id"]: q["order_fingerprint"] for q in data["questions"]}
+        self.answers, self.drafts, self.retired = {}, {}, []
+        self.earlier = None
+        saved = read_saved(self.path)
+        if saved is not None and saved.get("format") != RESULT_FORMAT:
+            self.earlier = self.path
+            self.path = os.path.join(folder, "L_결과_%s_v3.json" % name)
+            saved = read_saved(self.path)
+            if saved is not None and saved.get("format") != RESULT_FORMAT:
+                raise ValueError("%s는 이 도구의 결과 파일이 아닙니다. 파일을 옮긴 뒤 다시 시작하세요." % self.path)
+        if saved is not None:
+            self.load(saved)
+
+    def load(self, saved):
+        self.retired = list(saved.get("retired", []))
+        for kind, current in (("answers", self.answers), ("drafts", self.drafts)):
+            for case_id, entry in saved.get(kind, {}).items():
+                fingerprint = entry.get("order_fingerprint")
+                if fingerprint is not None and fingerprint == self.fingerprints.get(case_id):
+                    current[case_id] = entry
+                else:
+                    self.retired.append({"case_id": case_id, "kind": kind, "entry": entry})
+        for item in list(self.retired):
+            current = self.answers if item["kind"] == "answers" else self.drafts
+            fingerprint = item["entry"].get("order_fingerprint")
+            if (fingerprint is not None and fingerprint == self.fingerprints.get(item["case_id"])
+                    and item["case_id"] not in current):
+                current[item["case_id"]] = item["entry"]
+                self.retired.remove(item)
+
+    def replaced(self, case_id):
+        return any(item["case_id"] == case_id and item["entry"].get("order_fingerprint") is not None
+                   for item in self.retired)
 
     def write(self):
-        value = {"format": "l-annotation-v2", "form_version": self.data["form_version"], "annotator": self.name,
-                 "updated_at": now(), "answers": self.answers, "drafts": self.drafts}
+        value = {"format": RESULT_FORMAT, "form_version": self.data["form_version"], "annotator": self.name,
+                 "updated_at": now(), "answers": self.answers, "drafts": self.drafts, "retired": self.retired}
         temporary = self.path + ".tmp"
         with open(temporary, "w", encoding="utf-8") as handle:
             json.dump(value, handle, ensure_ascii=False, indent=1)
         os.replace(temporary, self.path)
 
     def save(self, case_id, number, state):
-        self.answers[case_id] = {"number": number, "initial": deepcopy(state["initial"]),
-                                 "clarified": deepcopy(state["clarified"]),
+        self.answers[case_id] = {"number": number, "order_fingerprint": self.fingerprints[case_id],
+                                 "initial": deepcopy(state["initial"]), "clarified": deepcopy(state["clarified"]),
                                  "difficulty": dict(state["difficulty"]), "saved_at": now()}
         self.drafts.pop(case_id, None)
         self.write()
 
     def save_draft(self, case_id, state):
-        self.drafts[case_id] = dict(deepcopy(state), saved_at=now())
+        self.drafts[case_id] = dict(deepcopy(state), order_fingerprint=self.fingerprints[case_id], saved_at=now())
         self.write()
 
     def state(self, case_id, data):
@@ -87,12 +125,13 @@ class Results:
         if case_id in self.drafts:
             draft = deepcopy(self.drafts[case_id])
             draft.pop("saved_at", None)
+            draft.pop("order_fingerprint", None)
             return draft, "저장하지 않았던 작업을 불러왔습니다. '저장하고 다음'을 눌러야 완료됩니다."
         if case_id in self.answers:
             answer = self.answers[case_id]
             return ({"initial": deepcopy(answer["initial"]), "clarified": deepcopy(answer["clarified"]),
                      "heard_again": True, "difficulty": dict(answer["difficulty"])}, "저장된 답을 불러왔습니다.")
-        return empty_state(data), ""
+        return empty_state(data), REPLACED_NOTICE if self.replaced(case_id) else ""
 
 
 class App:
@@ -106,7 +145,7 @@ class App:
         self.sheets = {}
         self.heard_again = False
         self.loaded = None
-        self.keep, self.drawing = {}, None  # Tk variables behind each sheet's visible check boxes
+        self.keep, self.drawing = {}, None
         root.title("피자 주문서 작성 도구")
         width, height = min(1280, root.winfo_screenwidth() - 40), min(900, root.winfo_screenheight() - 80)
         root.geometry("%dx%d+10+10" % (width, height))
@@ -150,7 +189,7 @@ class App:
             self.tabs.add(frame, text=title)
             self.sheets[stage] = {"frame": frame, "form": None}
         bottom = tk.Frame(root, bg=BG, padx=12, pady=6)
-        bottom.pack(fill="x", side="bottom", before=self.tabs)  # always visible on short screens
+        bottom.pack(fill="x", side="bottom", before=self.tabs)
         ratings = tk.Frame(bottom, bg=BG)
         ratings.pack(side="left")
         self.difficulty_vars, self.difficulty_buttons = {}, {}
@@ -173,7 +212,6 @@ class App:
         self.set_enabled(False)
         self.root.after(AUTOSAVE_MS, self.autosave)
 
-    # ----- session --------------------------------------------------------------
     def set_enabled(self, enabled):
         self.tabs.tab(1, state="normal" if enabled and self.heard_again else "disabled")
         self.again_button.configure(state="normal" if enabled else "disabled")
@@ -216,11 +254,20 @@ class App:
             return
         self.stash()
         self.loaded = None
-        self.results = Results(self.folder, name, self.data)
+        try:
+            self.results = Results(self.folder, name, self.data)
+        except ValueError as exc:
+            self.results = None
+            self.set_enabled(False)
+            self.progress_var.set(str(exc))
+            return
         ids = [q["id"] for q in self.data["questions"]]
         drafts = [i for i, case_id in enumerate(ids) if case_id in self.results.drafts]
         undone = [i for i, case_id in enumerate(ids) if case_id not in self.results.answers]
         self.go((drafts or undone or [0])[0])
+        if self.results.earlier:
+            self.status_var.set(EARLIER_NOTICE % (os.path.basename(self.results.earlier),
+                                                  os.path.basename(self.results.path)))
 
     def labels(self):
         marks = []
@@ -268,7 +315,6 @@ class App:
         self.heard_again = True
         self.again_label.configure(text=self.again_text(question))
         if self.sheets["clarified"]["form"] is None:
-            # 두 번째 주문서는 첫 주문서에서 시작해 바뀐 점만 고치면 된다.
             self.sheets["clarified"]["form"] = deepcopy(self.sheets["initial"]["form"])
             self.draw("clarified")
         self.set_enabled(True)
@@ -292,7 +338,6 @@ class App:
             self.status_var.set("모든 문항을 저장했습니다. %s 파일을 보내 주세요." % os.path.basename(self.results.path))
         self.go(self.index + 1 if self.index + 1 < len(self.data["questions"]) else self.index)
 
-    # ----- one order sheet ---------------------------------------------------------
     def draw(self, stage):
         tk, ttk = self.tk, self.ttk
         sheet = self.sheets[stage]
@@ -330,7 +375,6 @@ class App:
         window = canvas.create_window(0, 0, window=page, anchor="nw")
         page.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
-        # The wheel scrolls whichever pizza page the mouse is over.
         wheel = lambda event: canvas.yview_scroll(-int(event.delta / 120), "units")
         outer.bind("<Enter>", lambda _: canvas.bind_all("<MouseWheel>", wheel))
         outer.bind("<Leave>", lambda _: canvas.unbind_all("<MouseWheel>"))

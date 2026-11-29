@@ -212,11 +212,14 @@ class KitchenTests(unittest.TestCase):
         self.assertFalse(run_plan(load_orders()[0], wrong)["score"]["passed"])
 
     def test_existing_ten_orders_can_be_made_with_coordinate_tools(self):
-        source = Path(__file__).resolve().parents[1] / "data/samples/benchmark_cases_fixed_recipes.jsonl"
+        source = Path(__file__).resolve().parents[1] / "legacy/data/samples/benchmark_cases_fixed_recipes.jsonl"
         for line in source.read_text(encoding="utf-8").splitlines():
             case = json.loads(line)
             with self.subTest(case=case["id"]):
-                session = GameSession(case)
+                with self.assertRaisesRegex(ToolError, "0.2"):
+                    GameSession(case)
+                session = GameSession({key: value for key, value in case.items()
+                                       if key not in ("state", "environment_version")})
                 k = session.kitchen
                 for action in case["tool_calling"]:
                     tool, a = action["tool"], action["args"]
@@ -231,7 +234,6 @@ class KitchenTests(unittest.TestCase):
                                       if a["region"] == "whole" or (x < 0) == (a["region"] == "left")]
                             count = a["count"]
                             if a["region"] == "whole":
-                                # A physical whole-pizza placement spans both halves.
                                 points = sorted(points, key=lambda pt: pt[0])
                                 points = [points[0], points[-1], *points[1:-1]]
                                 requirements = case["answer"].get("pizzas", [])[p-1]

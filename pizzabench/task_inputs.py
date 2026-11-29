@@ -29,7 +29,6 @@ def build_task_input(case, task, *, clarified=False):
             visible["clarification_text"] = text
         result["question"] = visible
     if task in {"Reasoning", "E2E"}:
-        # Recipe names and categories in an order are resolved with the shop's menu.
         result["menu"] = menu()
 
     if task == "Reasoning":

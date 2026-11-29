@@ -8,8 +8,8 @@ from pizzabench.data_io import read_jsonl as load_jsonl
 
 
 ROOT = Path(__file__).resolve().parent.parent
-CASE = next(row for row in load_jsonl(ROOT / "data/samples/benchmark_cases_fixed_recipes.jsonl")
-            if row["id"] == "s_en_fixed_000439")
+CASE = next(row for row in load_jsonl(ROOT / "data/english100/benchmark_cases.jsonl")
+            if row["id"] == "en100_001")
 
 
 class TaskInputTests(unittest.TestCase):

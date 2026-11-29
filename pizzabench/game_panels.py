@@ -13,20 +13,19 @@ import threading
 import webbrowser
 
 from . import ai_runner
+from .batch import RESULTS_ROOT as RESULTS
+from .batch import run_reproducibility
 from .credentials import KEY_FILE, CredentialError, load_api_keys
 from .game_cli import ToolEnvironment
 from .kitchen import observable_state
 from .game_orders import PRACTICE
-from .providers import RequestPacer, create_session, list_models
+from .providers import PROVIDERS, RequestPacer, create_session, list_models
 
 
-ROOT = Path(__file__).resolve().parent.parent
-RESULTS = ROOT / "results"
 TERMINATION_LABELS = {"finished": "완료", "api_error": "API 오류", "request_limit": "요청 한도",
                       "tool_limit": "도구 한도", "time_limit": "시간 한도", "tool_error_limit": "도구 오류 반복",
-                      "cost_limit": "비용 한도", "cancelled": "중지", "not_run": "미실행"}
+                      "cost_limit": "비용 한도", "cancelled": "중지", "not_run": "미실행", "model_refusal": "모델 거절"}
 PRACTICE_IDS = {order["id"] for order in PRACTICE}
-GUI_PROVIDERS = ("gemini", "openai", "anthropic", "mistral", "vllm")
 
 
 def model_choices(provider, config):
@@ -76,10 +75,8 @@ class Panels:
         def label(row, text, **pack):
             tk.Label(row, text=text, bg=window.PAPER, fg=window.MUTED, font=(window.FONT, 9)).pack(side="left", **pack)
 
-        # Row 1: which case, how many, and the data windows.
         bar = rows[0]
         label(bar, "문항")
-        window.order_var = tk.StringVar()
         window.selector = ttk.Combobox(bar, textvariable=window.order_var, values=list(window.labels),
                                        state="readonly", width=30)
         window.selector.pack(side="left", padx=(4, 12))
@@ -92,11 +89,10 @@ class Panels:
         window.button(bar, "채점 결과", self.show_results, bg="#e8deca", fg=window.INK, padx=8, pady=3).pack(side="right")
         window.button(bar, "SLATE 데이터", self.show_slate, bg="#e8deca", fg=window.INK, padx=8, pady=3).pack(side="right", padx=4)
 
-        # Row 2: the model and its budget, then run and stop.
         bar = rows[1]
         label(bar, "AI 서비스")
         self.provider_var = tk.StringVar(value="anthropic")
-        provider = ttk.Combobox(bar, textvariable=self.provider_var, values=list(GUI_PROVIDERS), state="readonly", width=10)
+        provider = ttk.Combobox(bar, textvariable=self.provider_var, values=list(PROVIDERS), state="readonly", width=10)
         provider.pack(side="left", padx=(4, 10))
         provider.bind("<<ComboboxSelected>>", lambda _: self.provider_changed())
         label(bar, "모델")
@@ -121,19 +117,24 @@ class Panels:
         self.stop_button.pack(side="left", padx=(4, 0))
         self.provider_changed()
         self.update_buttons()
-        window.root.after(40, self.poll)
+        self.poll_timer = window.root.after(40, self.poll)
 
-    # ----- Tk-thread plumbing -------------------------------------------------
     def poll(self):
-        if self.window.closed:
-            return
-        while True:
+        self.poll_timer = None
+        while not self.window.closed:
             try:
                 job = self.inbox.get_nowait()
             except queue.Empty:
                 break
             job()
-        self.window.root.after(40, self.poll)
+        if not self.window.closed:
+            self.poll_timer = self.window.root.after(40, self.poll)
+
+    def close(self):
+        self.stop.set()
+        if self.poll_timer is not None:
+            self.window.root.after_cancel(self.poll_timer)
+            self.poll_timer = None
 
     def later(self, job):
         """Run on the Tk thread without waiting."""
@@ -146,7 +147,7 @@ class Panels:
         def run():
             try:
                 box["value"] = job()
-            except Exception as exc:  # returned to the worker, which decides how to stop
+            except Exception as exc:
                 box["error"] = exc
             finally:
                 done.set()
@@ -158,7 +159,6 @@ class Panels:
             raise box["error"]
         return box["value"]
 
-    # ----- settings -----------------------------------------------------------
     def provider_changed(self):
         provider = self.provider_var.get()
         choices = model_choices(provider, self.config)
@@ -169,7 +169,6 @@ class Panels:
         except CredentialError:
             present = False
         self.key_var.set("키 필요 없음" if provider == "vllm" else ("키 확인됨" if present else "키 없음"))
-        # Local models have no token price, so their budget is the request and tool limits.
         self.budget_entry.configure(state="disabled" if provider == "vllm" else "normal")
 
     def session_args(self):
@@ -183,12 +182,13 @@ class Panels:
         return provider, model, keys[provider], options
 
     def budget(self, provider, model):
-        if provider == "vllm" or not ai_runner.model_price(provider, model, self.config):
+        if provider == "vllm":
             return None
         value = float(self.budget_var.get())
+        ai_runner.validate_cost_limit(value)
         if value <= 0:
             raise ValueError("비용 한도는 0보다 커야 합니다.")
-        return value
+        return value if ai_runner.model_price(provider, model, self.config) else None
 
     def fetch_models(self):
         provider = self.provider_var.get()
@@ -212,7 +212,6 @@ class Panels:
         self.run_button.configure(state="disabled" if self.running else "normal")
         self.stop_button.configure(state="normal" if self.running else "disabled")
 
-    # ----- runs ---------------------------------------------------------------
     def start(self):
         if self.running:
             return
@@ -261,6 +260,7 @@ class Panels:
                 result = ai_runner.run_agent(order, session, environment=environment, execute=execute,
                                              stop=self.stop, max_cost_usd=budget, config=self.config,
                                              oven_seconds=window.oven_seconds, on_event=live)
+                result["reproducibility"] = run_reproducibility(session.settings)
                 path = self.save_single(result)
                 self.later(lambda: self.case_done(result, path))
             except Exception as exc:
@@ -292,6 +292,7 @@ class Panels:
 
     def start_batch(self, provider, model, key, options, budget):
         from .batch_engine import run_batch
+        from .dataset_record import run_record
 
         cases = self.batch_cases()
         folder = RESULTS / datetime.now().strftime("run_%Y%m%d_%H%M%S_%f")
@@ -313,7 +314,8 @@ class Panels:
                     if self.stop.is_set():
                         break
                     report = ai_runner.estimate_session(case, Offline(), config=self.config)
-                    low += report["optimistic"].get("total_usd") or 0
+                    amount = report["optimistic"]["total_usd"]
+                    low = low + amount if low is not None and amount is not None else None
                     high += report["conservative"].get("total_usd") or 0
                 if self.stop.is_set() or not self.on_main(lambda: self.confirm_batch(len(cases), priced, low, high, budget)):
                     self.later(lambda: self.finish_run("전체 문항 실행을 취소했습니다."))
@@ -333,7 +335,8 @@ class Panels:
                 result = run_batch(cases, provider, model, key, folder, max_total_cost_usd=budget,
                                    session_options=options, stop=self.stop, on_event=progress, config=self.config,
                                    session_factory=create_session,
-                                   environment_options={"oven_seconds": self.window.oven_seconds})
+                                   environment_options={"oven_seconds": self.window.oven_seconds},
+                                   data_record=run_record(cases, self.data_path))
                 self.batch_folder = folder
                 summary = result["summary"]
                 self.later(lambda: (self.finish_run(
@@ -348,13 +351,14 @@ class Panels:
     def confirm_batch(self, count, priced, low, high, budget):
         from tkinter import messagebox
         if priced:
-            text = (f"{count}개 문항을 실행합니다.\n예상 비용: 낙관 ${low:.2f}, 보수 ${high:.2f}\n"
+            estimate = (f"낙관 ${low:.2f}, 보수 ${high:.2f}" if low is not None
+                        else f"보수 ${high:.2f} (일부 문항은 초기 관측 크기로 근사)")
+            text = (f"{count}개 문항을 실행합니다.\n예상 비용: {estimate}\n"
                     f"비용 한도 ${budget:.2f}에 이르면 다음 문항을 시작하지 않습니다.\n\n계속할까요?")
         else:
             text = f"{count}개 문항을 실행합니다. 이 모델은 단가가 없어 비용 한도 없이 요청 수와 도구 호출 수로 제한합니다.\n\n계속할까요?"
         return messagebox.askyesno("전체 문항 실행", text, parent=self.window.root)
 
-    # ----- results ------------------------------------------------------------
     def add_result(self, actor, case_id, model, passed, requests, cost, evaluation, status, path=None):
         self.results.append({"time": datetime.now().strftime("%H:%M:%S"), "actor": actor, "case_id": case_id,
                              "model": model, "passed": passed, "requests": requests,
@@ -426,7 +430,6 @@ class Panels:
         else:
             self.window.status_var.set("열 수 있는 전체 문항 보고서가 없습니다.")
 
-    # ----- Q-SLATE data and model output --------------------------------------
     def case_changed(self):
         if self.slate_window is not None and self.slate_window.winfo_exists():
             self.fill_slate()
@@ -542,8 +545,8 @@ class Panels:
         calls = [{"tool": c["tool"], "args": c["args"]} for turn in run["turns"] for c in turn["calls"]]
         self.put(right["T"], json.dumps(calls, ensure_ascii=False, indent=2))
         for key in ("L", "A"):
-            self.put(right[key], f"현재 실행 방식은 모델이 주문을 읽고 곧바로 도구를 호출하므로 {key}를 따로 출력하지 않습니다.\n"
-                                 f"모델이 {key}를 쓰는 단계별 평가는 아직 구현되지 않았습니다.")
+            self.put(right[key], f"이 창은 직접 E2E의 도구 호출을 표시합니다.\n"
+                                 f"모델이 생성한 {key}는 단계 연결형 E2E의 문항별 결과에서 확인할 수 있습니다.")
         if not result:
             for key in ("S", "E"):
                 self.put(right[key], "실행이 끝나면 표시됩니다.")

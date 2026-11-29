@@ -99,6 +99,23 @@ class PanelTests(unittest.TestCase):
         self.assertFalse([t for t in texts if t and t[0] in "①②③④"])
         self.assertNotIn("주문을 읽고, 직접 만들어 보세요", texts)
 
+    def test_nonfinite_budget_keeps_the_gui_idle(self):
+        panels = self.game.panels
+        panels.provider_var.set("anthropic")
+        panels.provider_changed()
+        self.addCleanup(panels.budget_var.set, panels.budget_var.get())
+        self.addCleanup(panels.model_var.set, panels.model_var.get())
+        with mock.patch.object(game_panels, "create_session") as factory:
+            for model in ("claude-haiku-5-5", "unpriced-test-model"):
+                panels.model_var.set(model)
+                for value in ("nan", "inf", "-inf"):
+                    with self.subTest(model=model, value=value):
+                        panels.budget_var.set(value)
+                        panels.start()
+                        self.assertFalse(panels.running)
+                        self.assertIn("유한한", self.game.status_var.get())
+            factory.assert_not_called()
+
     def test_model_plays_the_shown_kitchen_and_reports_result(self):
         self.game.select_case("en100_001")
         self.start("current")
@@ -114,7 +131,7 @@ class PanelTests(unittest.TestCase):
         self.assertIn("[요청 1]", game.panels.transcript_text.get("1.0", "end"))
         reference, model = game.panels.compare_tabs["T"]
         self.assertIn('"tool": "create"', model.get("1.0", "end"))
-        self.assertIn("구현되지 않았습니다", game.panels.compare_tabs["A"][1].get("1.0", "end"))
+        self.assertIn("단계 연결형 E2E", game.panels.compare_tabs["A"][1].get("1.0", "end"))
         game.panels.slate_window.destroy()
         self.assertNotIn("sk-panel", Path(row["path"]).read_text(encoding="utf-8"))
         game.panels.show_results()

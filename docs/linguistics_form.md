@@ -4,6 +4,12 @@ L은 손님의 주문서이고, A는 요리사가 주문서를 보고 만드는 
 
 정의와 검증, 비교는 `pizzabench/linguistics_form.py`에 있다.
 
+## L과 A의 경계
+
+L은 공개된 주문에서 이해한 요청을 선택지로 남긴다. 예를 들어 하와이안 피자에 페스토를 요청하면 레시피 이름과 페스토를 체크한다. A에서는 공통 메뉴로 레시피 이름을 재료 목록에 펼치고, 주문에서 따로 지정한 소스와 제작 조건을 적용한다. 손님이 명시한 요구는 두 형식에 모두 나타날 수 있다.
+
+최초 주문의 L은 그때 들은 문장으로 작성한다. 재확인 L은 최초 주문과 재확인 문장을 함께 반영한다. A 검수에서는 두 문장과 원본 레시피, 주방 규칙을 대조한다. [Reasoning 실행과 채점](model_runs.md#독립-reasoning-평가)
+
 ## 구조
 
 ```json
@@ -55,29 +61,49 @@ assistant가 100문항의 `initial`과 `clarified`를 작성한 초안은 `pizza
 팀원은 초안과 정답을 보지 않는 작성 도구로 문항지를 푼다. 도구는 Python만 설치되어 있으면 추가 설치 없이 실행되는 파일 하나이며, 다음 명령으로 만든다.
 
 ```powershell
-python scripts/build_l_annotator.py --output dist/L_annotator
+python scripts/build_l_annotator.py --output dist/L_annotator_v3
 ```
 
-만들어진 `dist/L_annotator.zip`을 팀원에게 전달한다. `dist/`는 Git에서 제외된다. 압축을 풀고 `실행하기.bat`을 더블클릭해 이름을 적고 시작한다. 문항마다 손님의 첫 말만 듣고 ① 첫 주문서를 작성하고, "네?"를 눌러 다시 들은 말이 나타나면 ② 주문서를 작성한다. ②는 ①의 내용에서 시작한다. 이해 난이도(하, 중, 상)는 ① 첫 말만 들었을 때와 ② 다시 들은 뒤를 따로 고르고 "저장하고 다음"을 누른다. 문항은 드롭다운에서 고른다.
+새로 배포할 때는 `dist/L_annotator_v3.zip`을 전달한다. 이미 작성 중인 팀원은 처음 받은 도구에서 이어서 작성한다. 나중에 그 결과를 가져올 수 있도록 처음 배포한 ZIP도 보관한다. `dist/`는 Git에서 제외된다. 압축을 풀고 `실행하기.bat`을 더블클릭해 이름을 적고 시작한다. 문항마다 손님의 첫 말만 듣고 ① 첫 주문서를 작성하고, "네?"를 눌러 다시 들은 말이 나타나면 ② 주문서를 작성한다. ②는 ①의 내용에서 시작한다. 이해 난이도(하, 중, 상)는 ① 첫 말만 들었을 때와 ② 다시 들은 뒤를 따로 고르고 "저장하고 다음"을 누른다. 문항은 드롭다운에서 고른다.
 
 문항 순서는 문항 번호를 따른다. 번호는 구조 난이도 하, 중, 상을 번갈아 붙였으므로 1~50번과 51~100번에 구조 난이도가 고르게 나뉜다. 두 팀원이 50문항씩 나누어 작성하며 팀원 간 일치도는 재지 않는다. 난이도는 도구에 보이지 않는다.
 
 결과는 도구 폴더의 `L_결과_<이름>.json` 하나에 저장된다. "저장하고 다음"으로 끝낸 문항은 `answers`에 들어가고, 작성 중인 문항은 다른 문항으로 옮길 때, 창을 닫을 때, 30초마다 `drafts`에 들어간다. 파일은 임시 파일에 쓴 뒤 바꿔치기하므로 저장 도중 꺼져도 이전 내용이 남는다. 같은 이름으로 다시 시작하면 작성 중이던 문항, 없으면 아직 안 한 첫 문항을 연다. 드롭다운에는 문항마다 완료나 작성 중이 표시된다.
 
+같은 폴더에 구버전의 같은 이름 결과가 있으면, 새 도구의 작업은 `L_결과_<이름>_v3.json`에 저장된다. 이전 작업을 이어서 작성하려면 처음 받은 도구에서 연다.
+
 ```json
-{"format": "l-annotation-v2", "form_version": "l-form-v3", "annotator": "<이름>",
- "answers": {"<case id>": {"number": 1, "initial": {"pizzas": []}, "clarified": {"pizzas": []},
+{"format": "l-annotation-v3", "form_version": "l-form-v3", "annotator": "<이름>",
+ "answers": {"<case id>": {"number": 1, "order_fingerprint": "...",
+                           "initial": {"pizzas": []}, "clarified": {"pizzas": []},
                            "difficulty": {"initial": "상", "clarified": "하"}, "saved_at": "..."}},
- "drafts": {}}
+ "drafts": {}, "retired": []}
 ```
 
-받은 결과 파일은 `data/english100/l_annotations/`에 두고 초안과 비교한다. `drafts`는 비교에 쓰지 않는다.
+받은 결과 파일은 `data/english100/l_annotations/`에 두고 초안과 비교한다. 비교 대상은 완료한 `answers` 중 문항 ID와 공개 주문 두 문장이 현재 문항과 일치하는 답이다. `order_fingerprint`는 이 두 문장의 식별값이다. 자료에서 교체된 문항이 있으면 보고서에 제외한 답의 ID를 표시한다.
 
 ```powershell
-py scripts/compare_linguistics.py data/english100/l_annotations/L_결과_*.json --output l_review.md
+$annotations = Get-ChildItem -LiteralPath data/english100/l_annotations -Filter 'L_결과_*.json' -File
+py scripts/compare_linguistics.py $annotations.FullName --output ../pizza-benchmark-results/l_review.md
 ```
 
-보고서에는 단계별 완전 일치 비율, 가장 자주 갈린 선택지, 갈린 문항마다 다른 선택지, 단계별 이해 난이도 분포, ①에서 ②로 바뀐 난이도 표, 구조 난이도와 이해 난이도(①)의 교차표가 나온다. `--write-difficulty`를 붙이면 팀원이 고른 이해 난이도를 문항 데이터의 `question.difficulty.lcs`에 저장한다.
+`l-annotation-v2` 결과에는 주문 식별값이 없다. 작성할 때 실제로 사용한 ZIP, 압축을 푼 폴더 또는 `L_annotator.pyw`를 `--legacy-bundle`로 지정하면 그 배포본의 문항으로 동일성을 확인한다. 예전 `dist/L_annotator.zip`을 배포한 경우에는 다음 명령을 사용한다.
+
+```powershell
+py scripts/compare_linguistics.py $annotations.FullName --legacy-bundle dist/L_annotator.zip --output ../pizza-benchmark-results/l_review.md
+```
+
+보고서에는 단계별 완전 일치 비율, 선택지 차이, 단계별 이해 난이도 분포, ①에서 ②로 바뀐 난이도와 구조 난이도·이해 난이도의 교차표가 나온다. `--write-difficulty`를 붙이면 확인된 난이도를 `question.difficulty.lcs`에 저장한다. 같은 문항과 단계의 난이도가 서로 다르면 보고서에서 합의가 필요한 항목으로 확인하고, 그 라벨의 기존 저장값을 유지한다.
+
+### 합의한 L과 A 저장
+
+1. `data/english100/benchmark_cases.jsonl`에서 같은 문항 ID와 위키 출처를 확인하고, 채택한 최초·재확인 주문서를 `linguistics.initial`과 `linguistics.clarified`에 기록한다. 합의한 L에는 `review.linguistics_status`를 `approved`로 저장한다.
+2. 주문, 재확인과 원본 레시피를 대조한 제작 조건을 `answer`에 기록하고 `review.answer_status`를 `approved`로 저장한다. 두 답안의 검수가 끝나면 `review.status`를 `approved`로 기록한다.
+3. `python -m pizzabench.english100`으로 T, E와 평가 입력을 다시 만든다. 생성기는 승인된 L의 형식과, 승인된 재확인 L과 A의 일치를 확인한다. 참조 T를 주방에서 재생해 통과를 확인한 뒤 결과를 저장한다.
+
+`manifest.json`에서 승인 건수를 확인한다. 전체 문항의 `review.status`가 `approved`가 되면 `review_status`도 `approved`가 되고 버전은 `english100-v3`로 기록된다.
+
+생성기는 파일을 저장하기 전에 승인 상태와 주문서 형식을 확인한다. 전체 승인과 개별 미승인을 함께 기록한 문항은 승인 상태를 수정한 뒤 재생성한다. 편집한 미승인 L을 임시 후보로 두고 파생 파일을 갱신하려면 `python -m pizzabench.english100 --keep-edited en100_001`처럼 문항을 지정한다. 현재 생성 초안으로 다시 만들 때는 `--use-generated en100_001`을 쓴다. 두 옵션에서 `all`을 주면 차이가 있는 문항 전체에 적용한다. 검수 전 후보는 합의 후 1~3단계에 따라 승인한다.
 
 ## 난이도
 
@@ -89,7 +115,7 @@ py scripts/compare_linguistics.py data/english100/l_annotations/L_결과_*.json 
 py scripts/select_english100.py --drop 12:0 --reason "이해 난이도 하가 많아 교체"
 ```
 
-빠진 문항의 번호는 같은 구조 난이도의 다음 예비 주문이 이어받고, 다른 문항의 번호와 저장된 라벨은 그대로 남는다. 새 문항의 L 초안을 쓴 뒤 `python -m pizzabench.english100`으로 데이터를 다시 만든다.
+교체 키는 현재 문항의 `source.wiki_key`다. 빠진 문항의 번호는 같은 구조 난이도의 다음 예비 주문이 이어받는다. 유지되는 주문에는 저장한 난이도와 승인된 L/A가 따라간다. 교체는 새 문항의 L 초안이 준비된 뒤 반영할 수 있다. 이미 반영한 교체 키를 다시 지정하면 기존 교체 기록을 확인한다.
 
 ## 채점
 

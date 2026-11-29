@@ -7,20 +7,18 @@ import math
 from pathlib import Path
 import sys
 
+from .batch import run_reproducibility
 from .menu import menu
 from .environment import ToolError
 from .execution_eval import validate_plan
 from .game import GameSession, run_plan
 from .game_orders import load_orders
 from .kitchen import MAX_TOPPING_POINTS, Kitchen, observable_state
+from .providers import PROVIDERS
 
 
-# Version 2 returned S with coating coverage instead of the internal grid and undo history.
-# Version 3 follows kitchen v3 and answers an action with the changed pizza only; the full S,
-# including every topping coordinate, comes from observe.
 PROTOCOL_VERSION = "pizza-tools-jsonl-4"
 DEFAULT_KEY_FILE = Path(__file__).resolve().parent.parent / "configs" / "api_keys.local.json"
-# Levels all three paid services accept: Gemini thinkingLevel, OpenAI reasoning.effort, Claude effort.
 REASONING_LEVELS = ("low", "medium", "high")
 REASONING_PROVIDERS = {"gemini", "openai", "anthropic"}
 
@@ -103,7 +101,6 @@ class ToolEnvironment:
     def __init__(self, order, *, oven_seconds=6, reference_plan=None):
         if reference_plan is not None:
             validate_plan(reference_plan)
-            # Verify the GT plan in an independent environment before exposing it.
             if not run_plan(order, reference_plan, oven_seconds=oven_seconds)["score"]["passed"]:
                 raise ValueError("Reference plan does not satisfy this order")
         self.session = GameSession(order, oven_seconds=oven_seconds, reference_plan=reference_plan)
@@ -113,18 +110,22 @@ class ToolEnvironment:
     def fixed_plan(self):
         return self.session.reference_plan is not None
 
-    def ready(self):
-        observation = observable_state(self.session.observe())
+    def observation(self):
         if self.fixed_plan:
-            observation = {"state": observation["state"]}
+            return {"state": observable_state(self.session.kitchen.snapshot())}
+        return observable_state(self.session.observe())
+
+    def ready(self):
         ready = {"event": "ready", "protocol": PROTOCOL_VERSION,
                  "task": "tool_use" if self.fixed_plan else "order_execution",
                  "environment_version": self.session.kitchen.version,
-                 "observation": observation,
+                 "observation": self.observation(),
                  **({} if self.fixed_plan else {"menu": menu()}),
                  "tools": tool_definitions(self.session.kitchen, allow_clarification=not self.fixed_plan)}
         if self.fixed_plan:
             ready["plan"] = deepcopy(self.session.reference_plan)
+            ready["instructions"] = ("Execute the reference plan in order. When all plan actions are complete, "
+                                     "call finish to deliver the boxed pizzas.")
         return ready
 
     def request(self, text):
@@ -191,22 +192,22 @@ def serve(environment, stdin, stdout):
     return 1
 
 
-def model_options(options):
+def model_options(options, provider):
     """Session settings shared by the model run and the cost estimate."""
     settings = {"timeout": options.request_timeout}
-    if options.reasoning_effort != "default" and options.ai_provider in REASONING_PROVIDERS:
+    if options.seed is not None:
+        settings["seed"] = options.seed
+    if options.reasoning_effort != "default" and provider in REASONING_PROVIDERS:
         settings["reasoning_effort"] = options.reasoning_effort
-    if options.ai_provider == "anthropic":
-        settings["max_output_tokens"] = options.max_output_tokens
-    elif options.ai_provider == "openai" and options.max_output_tokens != 8192:
-        # OpenAI keeps the model default unless a different cap is requested explicitly.
+    if options.max_output_tokens is not None and provider in {"anthropic", "openai"}:
+        if options.max_output_tokens < 1:
+            raise ValueError("--max-output-tokens must be positive")
         settings["max_output_tokens"] = options.max_output_tokens
     return settings
 
 
 def run_model(order, plan, options):
     """Let a model play this order through the same tool protocol as stdin/stdout."""
-    # Imported here because the runner builds on ToolEnvironment from this module.
     from . import ai_runner
     from .credentials import load_api_keys
     from .providers import ProviderError, RequestPacer, create_session, list_models
@@ -219,6 +220,7 @@ def run_model(order, plan, options):
 
 
 def model_session(order, plan, options, ai_runner, load_api_keys, create_session, RequestPacer, list_models):
+    ai_runner.validate_cost_limit(options.max_cost, name="--max-cost")
     config = ai_runner.load_config()
     provider = options.ai_provider
     keys = load_api_keys(options.api_keys, required=[] if provider == "vllm" else [provider])
@@ -230,7 +232,7 @@ def model_session(order, plan, options, ai_runner, load_api_keys, create_session
         return 0
     extra = ai_runner.session_options_for(provider, model, config, base_url=options.base_url)
     session = create_session(provider, keys[provider], model,
-                             pacer=RequestPacer(options.request_interval), **model_options(options), **extra)
+                             pacer=RequestPacer(options.request_interval), **model_options(options, provider), **extra)
     rules = ai_runner.read_rules() if options.rules else None
     if options.estimate_cost:
         report = ai_runner.estimate_session(order, session, plan, rules=rules, config=config,
@@ -242,6 +244,7 @@ def model_session(order, plan, options, ai_runner, load_api_keys, create_session
                                  max_requests=options.max_requests, max_tools=options.max_tools,
                                  max_seconds=options.max_seconds, max_cost_usd=options.max_cost,
                                  config=config)
+    result["reproducibility"] = run_reproducibility(session.settings)
     session.close()
     if options.output:
         with options.output.open("x", encoding="utf-8") as handle:
@@ -262,7 +265,7 @@ def main(argv=None):
     parser.add_argument("--list-cases", action="store_true")
     model = parser.add_argument_group("model session",
                                       "Let an API model play the order instead of reading stdin")
-    model.add_argument("--ai-provider", choices=["gemini", "openai", "anthropic", "mistral", "vllm"],
+    model.add_argument("--ai-provider", choices=PROVIDERS,
                        help="Run this order with a model from the chosen service")
     model.add_argument("--ai-model", help="Exact model ID; defaults to configs/agent_models.json")
     model.add_argument("--api-keys", type=Path, default=DEFAULT_KEY_FILE,
@@ -274,10 +277,11 @@ def main(argv=None):
     model.add_argument("--rules", action="store_true",
                        help="Put docs/pizza_domain_rules.md before the ready event (off by default)")
     model.add_argument("--max-cost", type=float, help="Stop before the next request once this many USD are used")
+    model.add_argument("--seed", type=int, help="Model sampling seed, when supported by the API")
     model.add_argument("--max-requests", type=int, default=60)
     model.add_argument("--max-tools", type=int, default=150)
     model.add_argument("--max-seconds", type=float, default=900)
-    model.add_argument("--max-output-tokens", type=int, default=8192)
+    model.add_argument("--max-output-tokens", type=int, help="Output limit for Anthropic and OpenAI")
     model.add_argument("--reasoning-effort", choices=["default", *REASONING_LEVELS], default="medium",
                        help="Same reasoning level for Gemini, OpenAI and Anthropic; 'default' leaves each model's own")
     model.add_argument("--request-interval", type=float, default=3, help="Seconds between request starts")

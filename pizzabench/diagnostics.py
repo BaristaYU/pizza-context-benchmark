@@ -63,6 +63,9 @@ def diagnose(report):
     result = []
     if report.get('termination') == 'api_error' or report.get('error_code') is not None:
         result.append(_api_diagnostic(report))
+    if report.get('termination') == 'model_refusal':
+        result.append(_item('model_refusal', '모델 거절',
+                            '정상 응답에 모델의 거절 또는 서비스의 안전 차단이 담겼습니다. API 오류가 아니며, 이 응답은 채점하거나 도구를 실행하지 않습니다.'))
     score = report.get('score') or {}
     if not isinstance(score, dict):
         score = {}

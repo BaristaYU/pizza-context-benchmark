@@ -18,7 +18,7 @@ from .menu import menu as load_menu
 SLICES = {"slices_2": 2, "slices_4": 4, "slices_8": 8, "slices_18": 18, "no_cut": 0}
 SAUCE_NAMES = {"any": "Sauce", "tomato": "Tomato Sauce", "pesto": "Pesto Sauce"}
 WIKI_NAME = {ours: wiki for wiki, ours in wiki_orders.TOPPINGS.items()}
-WIKI_NAME["sliced_tomato"] = "Sliced Tomato"  # the form's key; A and the menu call it tomato
+WIKI_NAME["sliced_tomato"] = "Sliced Tomato"
 
 
 def _side(side, shop):
@@ -93,12 +93,15 @@ def _json_key(value):
 
 
 def _canonical_pizza(pizza):
-    value = dict(pizza)
+    value = {key: item for key, item in pizza.items()
+             if not (key in ("sauce_placement", "topping_placement", "topping_counts") and item == {})}
     for field in ("sauce", "toppings"):
         if field in value:
             value[field] = sorted(value[field])
-    if value.get("allow_half_swap"):
-        return min((value, _mirror(value)), key=_json_key)
+    if value.pop("allow_half_swap", False):
+        mirrored = _mirror(value)
+        if _json_key(mirrored) != _json_key(value):
+            return min(({**side, "allow_half_swap": True} for side in (value, mirrored)), key=_json_key)
     return value
 
 

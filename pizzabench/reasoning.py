@@ -7,14 +7,15 @@ from .task_inputs import build_task_input
 
 
 INPUT_STAGE = "clarified"
-PROMPT_FORMAT = "reasoning-l-menu-v1"
-SCORING_VERSION = "reasoning-a-v1"
+PROMPT_FORMAT = "reasoning-l-menu-v2"
+SCORING_VERSION = "reasoning-a-v2"
 SAUCES = ("any", "tomato", "pesto")
 REGIONS = ("whole", "left", "right")
 
 INSTRUCTIONS = """Derive the final requirements A from the completed order form (linguistics) and menu.
 Return one JSON object with pizza_count and pizzas, or an object with an alternatives array
-of complete orders when multiple distinct orders are allowed. Include every required pizza.
+of complete orders when multiple distinct orders are allowed. Your entire response is that
+JSON object. Include every required pizza.
 
 For each side, start with sauce of any kind and cheese. Expand checked recipe_* and category_*
 options with the menu, including a recipe or category's sauce and cheese if specified.
@@ -24,9 +25,11 @@ side applies to the whole pizza.
 
 Each pizza lists sauce (an array of any, tomato or pesto), cheese (a boolean), and toppings
 (an array of ingredient IDs). Use empty arrays for no sauce or no toppings. Include a
-topping_placement object mapping every topping to whole, left or right. Use sauce_placement
-when sauce is present and cheese_placement when cheese is present. Use consistent left/right
-coordinates across ingredients. Include allow_half_swap: true if the two sides have different
+topping_placement object mapping every topping to whole, left or right. When sauce is present,
+sauce_placement is an object mapping each ID in sauce to whole, left or right, for example
+{"tomato": "left", "pesto": "right"}. When cheese is present, cheese_placement is a single
+string: "whole", "left", or "right". Use consistent left/right coordinates across ingredients.
+Include allow_half_swap: true if the two sides have different
 requirements. If one half requires a particular sauce and the other accepts either, enumerate
 the complete orders for both choices.
 

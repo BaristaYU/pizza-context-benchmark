@@ -3,15 +3,16 @@ from collections import Counter
 from datetime import datetime
 from html import escape
 import json
+from .batch import case_attempted, case_result_file
 from .diagnostics import diagnose
 
 STATUS = {'finished': '제작 완료', 'api_error': 'API 오류', 'not_run': '미실행',
           'request_limit': '요청 제한', 'tool_limit': '도구 제한', 'time_limit': '시간 제한',
-          'tool_error_limit': '도구 오류 반복', 'cancelled': '중지', 'cost_limit': '비용 한도'}
+          'tool_error_limit': '도구 오류 반복', 'cancelled': '중지', 'cost_limit': '비용 한도',
+          'model_refusal': '모델 거절'}
 
 
 def token_counts(usage):
-    # 'input'/'output'/'total' come from the kitchen runner, which normalises every service.
     aliases = {'input': ('input', 'prompt_token_count', 'promptTokenCount'),
                'output': ('output', 'candidates_token_count', 'candidatesTokenCount'),
                'total': ('total', 'total_token_count', 'totalTokenCount')}
@@ -22,6 +23,12 @@ def token_counts(usage):
     return counts
 
 
+def case_passed(report, task):
+    if task in {"Tool Use", "Computer Use"} or report.get("task") in {"tool_use", "computer_use"}:
+        return report.get("termination") == "finished" and bool((report.get("evaluation") or {}).get("passed"))
+    return bool((report.get("score") or {}).get("passed"))
+
+
 def summarize(cases, results, model, *, task='E2E'):
     by_id = {case['id']: case for case in cases}
     rows = []
@@ -29,13 +36,15 @@ def summarize(cases, results, model, *, task='E2E'):
         case = by_id[report['case_id']]
         question = case.get('question') or {}
         termination = report['termination']
-        attempted = termination != 'not_run'
-        passed = attempted and bool((report.get('score') or {}).get('passed'))
+        attempted = case_attempted(termination)
+        passed = attempted and case_passed(report, task)
         records = report.get('records', [])
-        # OCS/LCS annotations are objects; cases without them report no difficulty.
         raw_difficulty = question.get('difficulty')
         difficulty = raw_difficulty if isinstance(raw_difficulty, dict) else {}
-        attempts = report.get('attempts') or ([report] if attempted else [])
+        attempts = [attempt for attempt in (report.get('attempts') or [])
+                    if case_attempted(attempt.get('termination'))]
+        if not attempts and attempted:
+            attempts = [report]
         cumulative_tokens = token_counts([usage for attempt in attempts for usage in attempt.get('usage', [])])
         cost = (report.get('cost') or {}).get('total_usd')
         attempt_costs = [(attempt.get('cost') or {}).get('total_usd') for attempt in attempts]
@@ -54,9 +63,14 @@ def summarize(cases, results, model, *, task='E2E'):
             'grading_errors': (report.get('score') or {}).get('errors', []), 'diagnostics': diagnose(report),
             'cost_usd': cost,
             'cumulative_cost_usd': round(sum(c for c in attempt_costs if c is not None), 6) if any(c is not None for c in attempt_costs) else None,
-            'result_file': case['id']+'.json'})
-        if task == 'Reasoning':
+            'result_file': case_result_file(case['id'])})
+        if task in {'NLU', 'Reasoning', 'Planning'}:
             rows[-1]['grading_status'] = (report.get('score') or {}).get('status')
+        if task == 'Staged E2E':
+            metrics = (report.get('evaluation') or {}).get('metrics', {})
+            rows[-1].update(failed_stage=report.get('failed_stage'),
+                            grading_status=(report.get('score') or {}).get('status'),
+                            tool_calls=metrics.get('tool_calls', 0), tool_errors=metrics.get('failed_calls', 0))
     attempted = sum(r['attempted'] for r in rows)
     completed = sum(r['termination'] == 'finished' for r in rows)
     passed = sum(r['passed'] for r in rows)
@@ -70,7 +84,9 @@ def summarize(cases, results, model, *, task='E2E'):
             'task': task, 'selected': len(rows), 'attempted': attempted, 'completed': completed,
             'passed': passed, 'grading_failed': sum(r['termination'] == 'finished' and not r['passed'] for r in rows),
             'api_errors': sum(r['termination'] == 'api_error' for r in rows),
-            'not_run': len(rows)-attempted, 'termination_counts': dict(Counter(r['termination'] for r in rows)),
+            'model_refusals': sum(r['termination'] == 'model_refusal' for r in rows),
+            'not_run': sum(r['termination'] == 'not_run' for r in rows),
+            'termination_counts': dict(Counter(r['termination'] for r in rows)),
             'success_rate_completed': passed/completed if completed else None,
             'success_rate_attempted': passed/attempted if attempted else None,
             'requests': sum(r['requests'] for r in rows), 'elapsed_seconds': round(sum(r['elapsed_seconds'] for r in rows), 2),
@@ -85,12 +101,17 @@ def summarize(cases, results, model, *, task='E2E'):
             'cost_usd': round(sum(r['cost_usd'] or 0 for r in rows), 6),
             'cumulative_cost_usd': round(sum(r['cumulative_cost_usd'] or 0 for r in rows), 6),
             'cost_note': 'configs/agent_models.json의 공개 단가로 계산한 추정 금액이며 실제 청구서와 다를 수 있습니다.'}
-    if task == 'Reasoning':
+    if task in {'NLU', 'Reasoning', 'Planning'}:
         statuses = Counter(row['grading_status'] for row in rows)
-        valid = passed + statuses['condition_mismatch']
+        valid = completed - statuses['format_error']
         summary.update(format_errors=statuses['format_error'], condition_mismatches=statuses['condition_mismatch'],
                        valid_answers=valid, success_rate_valid_answers=passed / valid if valid else None,
                        format_error_rate=statuses['format_error'] / completed if completed else None)
+        if task == 'Planning':
+            summary.update(execution_errors=statuses['execution_error'], not_submitted=statuses['not_submitted'])
+    if task == 'Staged E2E':
+        summary['stage_failures'] = dict(Counter(row['failed_stage'] for row in rows if row['failed_stage']))
+        summary['ineligible'] = summary['termination_counts'].get('ineligible', 0)
     return summary
 
 
@@ -112,10 +133,15 @@ def render_html(summary):
 <td>{'요청함' if row['clarification_requested'] else '없음'}</td><td>{'—' if row.get('cost_usd') is None else f"${row['cost_usd']:.4f}"}</td><td>{diagnostic_html}</td></tr>''')
     groups = ''.join(f"<tr><td>{esc(g['language'])}</td><td>{g['selected']}</td><td>{g['attempted']}</td><td>{g['passed']}</td></tr>" for g in summary['language_groups'])
     difficulty_known = sum(bool(r['difficulty'].get('ocs')) or bool(r['difficulty'].get('lcs')) for r in summary['rows'])
+    record = summary.get('data')
+    data_line = '데이터 검수 기록 없음' if not record else (
+        f"{'공식 실행' if record['official'] else '공식 실행 아님'} · 데이터 {record['dataset'].get('version') or '버전 기록 없음'}"
+        f" · 선택 {record['selection']['cases']}문항 중 L/A 승인 {record['selection']['both_approved']}문항")
     return f'''<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PizzaBench · AI 실험 결과</title>
 <style>body{{margin:0;background:#f4f6fa;color:#1f2937;font:15px/1.7 "Malgun Gothic",sans-serif}}main{{max-width:1440px;margin:auto;padding:42px 28px}}h1{{font-size:34px;line-height:1.3;margin:8px 0}}h2{{margin:32px 0 14px;font-size:22px}}p{{margin:8px 0;color:#596579}}.eyebrow{{color:#5364ba;font-weight:bold;letter-spacing:1px}}.cards{{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:26px 0}}.card,section{{background:white;border:1px solid #e0e5ed;border-radius:14px;padding:22px}}.card strong{{display:block;font-size:30px;color:#263757}}.card span,small{{display:block;color:#66738a;font-size:12px}}section{{margin-bottom:20px}}.table{{overflow:auto}}table{{width:100%;border-collapse:collapse;text-align:left;font-size:13px}}td,th{{padding:13px 10px;vertical-align:top;border-bottom:1px solid #e6eaf0}}th{{background:#f4f6fb;white-space:nowrap;color:#45516b}}td:first-child{{min-width:235px}}td p{{font-size:12px;margin:5px 0}}a{{color:#344b9e}}.badge{{display:inline-block;border-radius:20px;padding:3px 10px;white-space:nowrap;font-weight:bold}}.success{{background:#e4f4ed;color:#217653}}.warning{{background:#fff0dc;color:#8b5d1d}}.muted{{background:#e9edf3;color:#58677b}}code{{font-size:12px;background:#f1f3f8;padding:2px 5px;border-radius:4px}}.note{{border-left:3px solid #7b8bd1;padding-left:14px}}@media(max-width:800px){{.cards{{grid-template-columns:repeat(2,1fr)}}main{{padding:24px 14px}}}}@media print{{body{{background:white}}main{{padding:0}}section{{break-inside:avoid}}}}</style>
 <main><div class="eyebrow">PIZZA CONTEXT BENCHMARK / REAL API RUN</div><h1>AI 주문 제작 실험 결과</h1>
 <p>서비스 {esc(summary.get('provider', 'gemini'))} · 모델 <strong>{esc(summary['model'])}</strong> · E2E · {esc(summary['created_at'])}</p>
+<p>{esc(data_line)}</p>
 <div class="cards"><div class="card"><span>성공 / 실제 시도</span><strong>{summary['passed']} / {summary['attempted']}</strong><span>선택 {summary['selected']}개 · 미실행 {summary['not_run']}개</span></div>
 <div class="card"><span>시도 문항 기준 성공률</span><strong>{percent(summary['success_rate_attempted'])}</strong><span>성공 ÷ 실제 API 실행을 시도한 문항</span></div>
 <div class="card"><span>완료 선언 문항 기준 성공률</span><strong>{percent(summary['success_rate_completed'])}</strong><span>성공 ÷ 완료 선언 {summary['completed']}개</span></div>
@@ -131,6 +157,6 @@ def render_html(summary):
 <h2>언어별 묶음</h2><table><tr><th>언어</th><th>선택 문항</th><th>시도</th><th>성공</th></tr>{groups}</table>
 <p>난이도 OCS/LCS 중 하나 이상 주석이 있는 문항: {difficulty_known} / {summary['selected']}개. 미주석은 난이도 0으로 처리하지 않습니다.</p></section>
 <section><h2>통제변수와 사용량 측정</h2><p>통제변수 지문: <code>{esc(summary.get('control_fingerprint', '기록 없음 · 자동 이어 실행 불가'))}</code></p><p>프롬프트·대화 이력·도구·제작 환경·채점·API 생성 설정·요청 간격·예산은 사용량 감소를 위해 변경하지 않습니다. 성공 문항의 중복 호출을 방지하고 실제 제공된 사용량만 측정합니다. 토큰 감소를 보장하지 않습니다.</p><details><summary>기록된 통제변수</summary><pre>{esc(json.dumps(summary.get('controls', {}),ensure_ascii=False,indent=2))}</pre></details><h2>해석과 한계</h2><p class="note">이번 자료는 {esc(summary.get('data_source', 'english100/benchmark_cases.jsonl'))}에서 선택한 {summary['selected']}개 문항의 결과입니다. 한 모델의 단일 실행이며, 다른 모델과는 통제변수 지문이 같은 실행끼리만 비교합니다.</p>
-<p>완료 선언 후 기존 채점기로 실제 피자와 제출을 검사합니다. 조건 미충족 {summary['grading_failed']}개, API 오류 {summary['api_errors']}개입니다. HTTP 429 발생 시 배치를 중단하고 남은 문항을 미실행으로 보존합니다. 토큰 합계는 서버가 제공한 전체 값이며 입력·출력 외 사고 토큰 등이 포함될 수 있습니다. 사용량을 받지 못한 요청은 토큰 집계에서 빠질 수 있으므로 청구 금액으로 간주하지 않습니다.</p>
+<p>완료 선언 후 기존 채점기로 실제 피자와 제출을 검사합니다. 조건 미충족 {summary['grading_failed']}개, API 오류 {summary['api_errors']}개, 모델 거절 {summary.get('model_refusals', 0)}개입니다. HTTP 429 발생 시 배치를 중단하고 남은 문항을 미실행으로 보존합니다. 토큰 합계는 서버가 제공한 전체 값이며 입력·출력 외 사고 토큰 등이 포함될 수 있습니다. 사용량을 받지 못한 요청은 토큰 집계에서 빠질 수 있으므로 청구 금액으로 간주하지 않습니다.</p>
 <p>각 문항은 최대 요청 {summary['limits'].get('requests', '—')}회, 도구 {summary['limits'].get('tools', '—')}회, {summary['limits'].get('seconds', '—')}초 제한입니다. 자동 통신 재시도는 없습니다.</p>
 <details><summary>실제 모델·SDK 설정</summary><pre>{esc(json.dumps(summary['model_settings'], ensure_ascii=False, indent=2))}</pre></details></section></main></html>'''
