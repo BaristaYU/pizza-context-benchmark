@@ -4,14 +4,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pizzabench import providers
 from pizzabench.ai_runner import reference_plan_for
+from pizzabench.batch import _results_root, write_json
 from pizzabench.batch_engine import run_batch
-from pizzabench.comparison import compare_summaries
+from pizzabench.batch_report import summarize
+from pizzabench.comparison import compare_summaries, render_comparison
 from pizzabench.controls import build_controls, source_digest
+from pizzabench.failure_report import load_run
 from pizzabench.game_cli import ToolEnvironment
 from pizzabench.game_orders import load_orders
-from pizzabench.providers import MistralSession, ProviderError
+from pizzabench.providers import ProviderError
 
 
 SECRET = "sk-batch-secret"
@@ -59,6 +61,37 @@ class BatchTest(unittest.TestCase):
         return run_batch(CASES, provider, model, SECRET, folder, request_interval=0,
                          session_factory=factory(**session_options), **options)
 
+    def test_local_results_directory_overrides_sibling_default(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo = Path(root).resolve() / "repo"
+            config = repo / "configs" / "results_dir.local.txt"
+            config.parent.mkdir(parents=True)
+            self.assertEqual(_results_root(repo), repo.parent / "pizza-benchmark-results")
+            destination = repo.parent / "project exports"
+            config.write_text(f"{destination}\n", encoding="utf-8-sig")
+            self.assertEqual(_results_root(repo), destination)
+
+    def test_json_replace_retries_a_windows_sharing_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "summary.json"
+            write_json(path, {"attempted": 1})
+            replace = Path.replace
+            calls = []
+
+            def locked_once(source, destination):
+                calls.append(destination)
+                if len(calls) == 1:
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"attempted": 1})
+                    error = PermissionError("temporary sharing error")
+                    error.winerror = 5
+                    raise error
+                return replace(source, destination)
+
+            with mock.patch.object(Path, "replace", locked_once), mock.patch("pizzabench.batch.sleep"):
+                write_json(path, {"attempted": 2})
+            self.assertEqual(calls, [path, path])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"attempted": 2})
+
     def test_run_writes_reports_history_and_redacts_key(self):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root) / "run"
@@ -83,7 +116,7 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(second["summary"]["passed"], 2)
             report = json.loads((folder / "en100_001.json").read_text(encoding="utf-8"))
             self.assertEqual([attempt["termination"] for attempt in report["attempts"]], ["api_error", "finished"])
-            third = self.run_batch(folder, resume=True, fail=500)  # finished cases are not called again
+            third = self.run_batch(folder, resume=True, fail=500)
             self.assertEqual(third["summary"]["passed"], 2)
 
     def test_resume_rejects_changed_service_settings(self):
@@ -97,7 +130,6 @@ class BatchTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "서비스 생성 설정"):
                 run_batch(CASES, "anthropic", "claude-haiku-5-5", SECRET, folder, resume=True,
                           request_interval=0, session_factory=changed)
-            # The unchanged settings still resume.
             self.assertEqual(self.run_batch(folder, resume=True)["summary"]["passed"], 2)
 
     def test_resume_rejects_changed_experiment(self):
@@ -109,12 +141,47 @@ class BatchTest(unittest.TestCase):
 
     def test_total_budget_stops_the_batch(self):
         with tempfile.TemporaryDirectory() as root:
-            # 1M input tokens per request costs $0.10 on Haiku; the first case spends past $0.15.
             result = self.run_batch(Path(root) / "run", cost_tokens=1_000_000, max_total_cost_usd=0.15, per_turn=2)
             summary = result["summary"]
             self.assertEqual(summary["batch_stop_reason"], "cost_limit")
             self.assertEqual(summary["not_run"], 1)
             self.assertEqual(summary["rows"][0]["termination"], "cost_limit")
+
+    def test_invalid_budgets_stop_before_opening_a_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "run"
+            session = mock.Mock()
+            for field in ("max_cost_usd", "max_total_cost_usd"):
+                for value in (float("nan"), float("inf"), float("-inf"), -0.01):
+                    with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "유한한"):
+                        run_batch(CASES, "anthropic", "claude-haiku-5-5", SECRET, folder,
+                                  session_factory=session, **{field: value})
+            session.assert_not_called()
+            self.assertFalse(folder.exists())
+
+    def test_reserved_names_keep_case_json_history_and_resume(self):
+        names = ("summary", "RUN_MANIFEST", "batch_state", "active_case_snapshot", "substitution_comparison")
+        cases = [{**CASES[0], "id": name} for name in names]
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "run"
+            options = {"request_interval": 0, "session_factory": factory()}
+            result = run_batch(cases, "anthropic", "claude-haiku-5-5", SECRET, folder, **options)
+            self.assertEqual(result["summary"]["passed"], len(names))
+            _, analysis = load_run(folder)
+            html = (folder / "report.html").read_text(encoding="utf-8")
+            for entry in result["summary"]["rows"]:
+                case_id = entry["case_id"]
+                relative = f"cases/{case_id}.json"
+                self.assertEqual(entry["result_file"], relative)
+                case_report = json.loads((folder / relative).read_text(encoding="utf-8"))
+                self.assertEqual(case_report["case_id"], case_id)
+                self.assertEqual(Path(analysis[case_id]["record"]), (folder / relative).resolve())
+                self.assertIn(f'href="{relative}"', html)
+                self.assertTrue((folder / "history" / case_id / "attempt_0001.json").is_file())
+            options["session_factory"] = factory(fail=500)
+            resumed = run_batch(cases, "anthropic", "claude-haiku-5-5", SECRET, folder, resume=True, **options)
+            self.assertEqual(resumed["summary"]["passed"], len(names))
+            self.assertEqual(resumed["summary"]["attempt_records"], len(names))
 
     def test_unopenable_case_fails_before_any_request(self):
         broken = [{**CASES[0], "state": {"environment_version": "mock-kitchen-2"}}]
@@ -141,6 +208,26 @@ class ControlsTest(unittest.TestCase):
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_ineligible_cases_do_not_count_as_attempts(self):
+        outcomes = ("finished", "ineligible", "not_run", "api_error")
+        cases = [{"id": f"case_{index}"} for index in range(len(outcomes))]
+        reports = [{"case_id": case["id"], "termination": outcome, "score": {"passed": outcome == "finished"}}
+                   for case, outcome in zip(cases, outcomes)]
+        summary = summarize(cases, reports, "offline", task="Staged E2E")
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                if legacy:
+                    for row in summary["rows"]:
+                        del row["attempted"]
+                    summary["rows"][1]["attempt_count"] = 1
+                    summary["attempt_records"] += 1
+                comparison = compare_summaries([summary])
+                run = comparison["runs"][0]
+                self.assertEqual((run["selected"], run["attempted"], run["passed"]), (4, 2, 1))
+                self.assertEqual((run["not_run"], run["ineligible"], run["attempt_records"]), (1, 1, 2))
+                self.assertEqual(run["latest_success_rate_attempted"], 0.5)
+                self.assertIn("대체 조건 미충족 1", render_comparison(comparison))
+
     def test_services_compare_when_experiment_matches_and_settings_are_reported(self):
         summaries = []
         with tempfile.TemporaryDirectory() as root:
@@ -150,19 +237,6 @@ class ComparisonTest(unittest.TestCase):
         self.assertTrue(comparison["comparable"])
         self.assertTrue(any("생성 설정" in warning for warning in comparison["warnings"]))
         self.assertIsNotNone(comparison["runs"][0]["cumulative_cost_usd"])
-
-
-class CompatibleProviderTest(unittest.TestCase):
-    def test_mistral_uses_its_endpoint(self):
-        calls = []
-
-        def fake(url, headers, body=None, **_):
-            calls.append((url, body))
-            return {"choices": [{"message": {"content": "", "tool_calls": []}}], "usage": {}}
-        with mock.patch.object(providers, "request_json", side_effect=fake):
-            MistralSession(SECRET, "mistral-small-latest").ask("prompt", [{"name": "observe"}])
-        self.assertTrue(calls[0][0].startswith("https://api.mistral.ai/v1/"))
-        self.assertTrue(calls[0][1]["parallel_tool_calls"])
 
 
 if __name__ == "__main__":

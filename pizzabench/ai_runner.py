@@ -7,20 +7,23 @@ on the grading side, exactly as in the stdin/stdout session.
 
 import json
 from copy import deepcopy
+from datetime import datetime, timezone
+from math import isfinite
 from pathlib import Path
 from threading import Event
 from time import monotonic
 
 from .game_cli import ToolEnvironment
-from .kitchen import observable_state
 
 
 CONFIG_FILE = Path(__file__).resolve().parent.parent / "configs" / "agent_models.json"
 TERMINATION = {"finished", "cancelled", "time_limit", "tool_limit", "tool_error_limit", "request_limit",
-               "cost_limit", "api_error"}
+               "cost_limit", "api_error", "environment_error", "model_refusal"}
 
-# The first message is the CLI's ready event, so a model starts from exactly what a stdin
-# client sees. No task instruction is added; the tool list travels in the API's tool field.
+
+class ObservationError(RuntimeError):
+    """The local environment could not produce a model observation."""
+
 PROMPT_FORMAT = "cli-ready-event-v1"
 
 
@@ -29,10 +32,25 @@ def load_config(path=None):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def model_price(provider, model, config=None):
+def model_price(provider, model, config=None, *, on_date=None):
     """Published price per 1M tokens, or None when the model is not in the table."""
     config = config or load_config()
-    return (config.get("pricing", {}).get(provider) or {}).get(model)
+    price = (config.get("pricing", {}).get(provider) or {}).get(model)
+    if not price:
+        return None
+    day = (on_date or datetime.now(timezone.utc).date()).isoformat()
+    if day > price.get("valid_through", day):
+        return None
+    next_rate = price.get("next_rate")
+    if next_rate and day >= next_rate["effective_on"]:
+        return {"input": next_rate["input"], "output": next_rate["output"]}
+    return {name: value for name, value in price.items() if name not in ("next_rate", "valid_through")}
+
+
+def validate_cost_limit(value, *, name="비용 한도"):
+    if value is not None and (type(value) not in (int, float) or value < 0
+                              or (type(value) is float and not isfinite(value))):
+        raise ValueError(f"{name}에 유한한 0 이상의 숫자를 입력하세요.")
 
 
 def usage_total(usages):
@@ -69,8 +87,8 @@ def build_prompt(ready, *, rules=None):
 
 
 def idle_message(environment):
-    """Sent when a reply has no tool call: the current observation, as observe would return."""
-    event = {"event": "observation", **observable_state(environment.session.observe())}
+    """When a reply has no tool call, send the observation allowed by the current task."""
+    event = {"event": "observation", **environment.observation()}
     return json.dumps(event, ensure_ascii=False)
 
 
@@ -104,9 +122,10 @@ def safe_error(exc):
 def run_agent(order, session, *, oven_seconds=6,
               reference_plan=None, rules=None, max_requests=60, max_tools=150, max_seconds=900,
               max_consecutive_errors=5, max_cost_usd=None, stop=None, on_event=None,
-              config=None, environment=None, execute=None):
+              config=None, environment=None, execute=None, observe_image=None):
     """Play one order. ``environment`` and ``execute`` let a window run the tool calls on its
     own thread and draw the same kitchen; by default the runner owns both."""
+    validate_cost_limit(max_cost_usd)
     stop = stop or Event()
     started = monotonic()
     config = config or load_config()
@@ -140,21 +159,30 @@ def run_agent(order, session, *, oven_seconds=6,
             if elapsed() >= max_seconds:
                 reason = "time_limit"
                 break
-            # The budget is checked before each request, so a run stops after the request
-            # that crosses it; it cannot stop a request that is already being generated.
             if max_cost_usd is not None and cost_of(usages, provider, model, config)["total_usd"] >= max_cost_usd:
                 reason = "cost_limit"
                 break
+            image, frame = observe_image() if observe_image is not None else (None, None)
             requests += 1
-            actions, usage = session.ask(prompt, tools)
+            if image is None:
+                actions, usage = session.ask(prompt, tools)
+            else:
+                actions, usage = session.ask(prompt, tools, image=image)
             usages.append(usage)
-            # What the model returned this turn, for monitoring: reasoning summary, text and calls.
             output = getattr(session, "last_output", None) or {}
             turn = {"request": requests, "reasoning": output.get("reasoning") or "", "text": output.get("text") or "",
                     "reasoning_scope": output.get("reasoning_scope"), "raw_reply": output.get("raw"),
-                    "calls": [], "usage": {key: usage.get(key) for key in ("input", "output", "total")}}
+                            "stop_reason": output.get("stop_reason"), "calls": [],
+                            "usage": {key: usage.get(key) for key in ("input", "output", "total")}}
+            if frame is not None:
+                turn["frame"] = frame
+            if output.get("refused"):
+                turn["stop_details"] = output.get("stop_details")
             turns.append(turn)
             emit()
+            if output.get("refused"):
+                reason = "model_refusal"
+                break
             if stop.is_set():
                 reason = "cancelled"
                 break
@@ -184,10 +212,15 @@ def run_agent(order, session, *, oven_seconds=6,
                     break
             if reason in TERMINATION - {"request_limit"}:
                 break
-            session.reply(results, idle=None if actions else idle_message(environment))
-    except Exception as exc:  # provider, cancellation and serialisation failures share one exit
+            idle = None
+            if not actions:
+                idle = "The current kitchen screen is attached. Continue with a screen tool." if observe_image else idle_message(environment)
+            session.reply(results, idle=idle)
+    except Exception as exc:
         if stop.is_set() or type(exc).__name__ == "CancelledRequest":
             reason = "cancelled"
+        elif isinstance(exc, ObservationError):
+            reason, error = "environment_error", str(exc)
         else:
             reason = "api_error"
             code = getattr(exc, "code", None)
@@ -233,7 +266,7 @@ def reference_plan_for(order, state):
     return plan_from_answer(order["answer"], state)
 
 
-def conversation_profile(order, plan, **environment_options):
+def conversation_profile(order, plan, *, require_pass=False, **environment_options):
     """Replay a plan offline and measure what each turn would add to the conversation."""
     environment = ToolEnvironment(order, **environment_options)
     turns = []
@@ -242,23 +275,22 @@ def conversation_profile(order, plan, **environment_options):
         text = json.dumps(command, ensure_ascii=False)
         response = environment.request(text)
         reply = json.dumps(response, ensure_ascii=False)
-        turns.append({"call": len(text), "response": len(reply), "ok": bool(response.get("ok")),
-                      "text": text + "\n" + reply})
+        turns.append({"call": len(text), "response": len(reply), "ok": bool(response.get("ok"))})
+    if require_pass and (not all(turn["ok"] for turn in turns)
+                         or not (environment.session.evaluation or {}).get("passed")):
+        raise ValueError("The estimated plan does not complete the order")
     return turns
 
 
-# Used only when a service has no free token counter (OpenAI). Both sit above the densities
-# measured with Gemini countTokens on this prompt (0.26 per character for the prompt and
-# 0.34 for tool JSON), so the fallback errs toward a higher estimate.
 FALLBACK_TOKENS_PER_CHARACTER = {"prompt": 0.30, "conversation": 0.40}
 
 
-def scenario(base_tokens, turns, *, ratio, reasoning_tokens, price):
+def scenario(base_tokens, turns, *, ratio, reasoning_tokens, price, input_tokens_per_previous_turn=0):
     """Every request resends the prompt and all earlier turns; sum that, then price it."""
     carried = 0
     input_tokens = output_tokens = 0
-    for turn in turns:
-        input_tokens += base_tokens + int(carried * ratio)
+    for previous_turns, turn in enumerate(turns):
+        input_tokens += base_tokens + int(carried * ratio) + previous_turns * input_tokens_per_previous_turn
         carried += turn["call"] + turn["response"]
         output_tokens += int(turn["call"] * ratio) + reasoning_tokens
     count = len(turns)
@@ -277,8 +309,8 @@ def estimate_session(order, session, plan=None, *, rules=None, config=None, max_
 
     The optimistic case assumes the model plays the verified reference plan with one tool
     call per turn. The conservative case assumes it uses every allowed request and that each
-    turn carries the largest response seen plus a reasoning allowance. The prompt and the
-    replayed conversation are counted with the service's free token counter when it has one.
+    turn carries the largest response seen plus a reasoning allowance. A service's free
+    token counter receives the initial prompt only. Replay lengths are measured locally.
     """
     config = config or load_config()
     environment_options = {"oven_seconds": oven_seconds}
@@ -287,29 +319,51 @@ def estimate_session(order, session, plan=None, *, rules=None, config=None, max_
     prompt = build_prompt(ready, rules=rules)
     tools = ready["tools"]
     base_chars = len(prompt) + len(json.dumps(tools, ensure_ascii=False))
-    plan = list(plan) if plan is not None else reference_plan_for(order, environment.session.kitchen.snapshot())
-    turns = conversation_profile(order, plan, **environment_options)
-    sample = "\n".join(turn["text"] for turn in turns)
+    profile_error = None
+    if plan is None:
+        from .reasoning import validate_answer
+
+        validate_answer(order["answer"])
+        try:
+            plan = reference_plan_for(order, environment.session.kitchen.snapshot())
+            turns = conversation_profile(order, plan, require_pass=True, **environment_options)
+        except ValueError as exc:
+            plan = None
+            profile_error = str(exc)
+            probe = {"tool": "observe", "args": {}}
+            observed = environment.request(json.dumps(probe))
+            turns = [{"call": len(json.dumps(probe)), "response": len(json.dumps(observed, ensure_ascii=False))}]
+    else:
+        turns = conversation_profile(order, plan, require_pass=True, **environment_options)
+    ratio = FALLBACK_TOKENS_PER_CHARACTER["conversation"]
     try:
         base_tokens, counting = session.count_tokens(prompt, tools), "provider endpoint"
-        ratio = session.count_tokens(sample, []) / len(sample)
     except Exception:
         base_tokens = int(base_chars * FALLBACK_TOKENS_PER_CHARACTER["prompt"])
-        ratio, counting = FALLBACK_TOKENS_PER_CHARACTER["conversation"], "fallback ratio"
+        counting = "fallback ratio"
     worst = max(turn["response"] for turn in turns)
     call = max(turn["call"] for turn in turns)
     provider, model = getattr(session, "provider", "unknown"), getattr(session, "model", None)
     price = model_price(provider, model, config)
     heavy = [{"call": call, "response": worst} for _ in range(max_requests)]
+    optimistic = (scenario(base_tokens, turns, ratio=ratio, reasoning_tokens=0, price=price)
+                  if plan is not None else {"priced": False, "total_usd": None})
+    assumptions = {
+        "optimistic": "모델이 참조 계획과 같은 호출을 한 턴에 하나씩 수행하고 추론 토큰이 없는 경우",
+        "conservative": f"허용된 {max_requests}요청을 모두 사용하고 매 턴 가장 큰 응답과 추론 {reasoning_tokens}토큰이 붙는 경우",
+    }
+    if plan is None:
+        assumptions.update(optimistic="재생이 통과한 참조 계획이 필요함",
+                           conservative=f"초기 주방 관측 크기와 턴당 추론 {reasoning_tokens}토큰으로 {max_requests}요청을 근사")
     return {"case_id": order["id"], "provider": provider, "model": model, "price_per_mtok": price,
             "token_counting": counting, "base_prompt_characters": base_chars, "base_prompt_tokens": base_tokens,
             "conversation_tokens_per_character": round(ratio, 4),
-            "reference_plan_calls": len(plan), "rules_included": bool(rules),
-            "optimistic": scenario(base_tokens, turns, ratio=ratio, reasoning_tokens=0, price=price),
+            "reference_plan_calls": len(plan) if plan is not None else None, "rules_included": bool(rules),
+            "profile_source": "verified_plan" if plan is not None else "initial_observation",
+            "profile_error": profile_error,
+            "optimistic": optimistic,
             "conservative": scenario(base_tokens, heavy, ratio=ratio, reasoning_tokens=reasoning_tokens, price=price),
-            "assumptions": {"optimistic": "모델이 참조 계획과 같은 호출을 한 턴에 하나씩 수행하고 추론 토큰이 없는 경우",
-                            "conservative": f"허용된 {max_requests}요청을 모두 사용하고 매 턴 가장 큰 응답과 "
-                                            f"추론 {reasoning_tokens}토큰이 붙는 경우"}}
+            "assumptions": assumptions}
 
 
 def session_options_for(provider, model, config=None, *, base_url=None):

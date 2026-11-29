@@ -219,8 +219,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Machine-local benchmark credentials
-/configs/api_keys.local.json
+# Machine-local benchmark settings
+api_keys.local.json
+/configs/results_dir.local.txt
 
 # Exploratory experiments and local runtimes
 /research/
@@ -231,6 +232,5 @@ __marimo__/
 /scripts/prepare_language_eval_runtime.py
 /scripts/prepare_linguistics_grid_runtime.py
 
-# Model run outputs and keys (raw responses stay outside Git, as in main)
+# Legacy or explicitly chosen in-repository result folders
 results/
-api_keys.local.json

@@ -7,10 +7,6 @@ import math
 from .environment import DEFAULT_REGISTRY, ToolError
 
 
-# Version 3: toppings are placed as a list of points per call, and baking finishes as soon as
-# the pizza goes in, landing it on the cutting board. There is no wait or take-out step.
-# Version 4: sauce and cheese are recorded only as covered grid cells; the state has no
-# scoring profile.
 VERSION = "mock-kitchen-4"
 MAX_TOPPING_POINTS = 200
 EDIBLE_RADIUS = 0.86
@@ -23,18 +19,33 @@ COATING_GRID = tuple(
 )
 REGION_CELLS = {region: [i for i, (x, _) in enumerate(COATING_GRID) if region == "whole" or (x < 0) == (region == "left")]
                 for region in ("whole", "left", "right")}
-# Topping guides: a centred 4x4 grid with 0.3 spacing, eight points on each half.
 GUIDE_STEP = 0.3
 GUIDE_POINTS = tuple((round((i - 1.5) * GUIDE_STEP, 6), round((j - 1.5) * GUIDE_STEP, 6))
                      for j in range(4) for i in range(4))
 
 
+def require_current_environment(order):
+    declared = order.get("environment_version")
+    if declared is not None and declared != VERSION:
+        raise ToolError(f"{order.get('id')}: environment_version {declared!r} is not supported; expected {VERSION}")
+    state = order.get("state")
+    if state is not None and (not isinstance(state, dict) or state.get("environment_version") != VERSION):
+        found = state.get("environment_version") if isinstance(state, dict) else type(state).__name__
+        raise ToolError(f"{order.get('id')}: the initial state is not a {VERSION} state (found {found!r})")
+
+
 def number(value, name, minimum=None):
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float):
+        raise ToolError(f"{name} must be a finite number")
+    try:
+        parsed = float(value)
+    except OverflowError:
+        raise ToolError(f"{name} must be a finite number") from None
+    if not math.isfinite(parsed):
         raise ToolError(f"{name} must be a finite number")
     if minimum is not None and value < minimum:
         raise ToolError(f"{name} must be at least {minimum}")
-    return float(value)
+    return parsed
 
 
 def region_of(points):
@@ -53,6 +64,15 @@ def cut_angle(start, end):
     if abs(x1 * y2 - y1 * x2) / length > 0.2 or x1 * x2 + y1 * y2 >= 0:
         raise ToolError("The cutter must cross the center of the pizza")
     return math.degrees(math.atan2(dy, dx))
+
+
+def cut_lines(angles):
+    unique = []
+    for raw_angle in angles:
+        angle = raw_angle % 180
+        if not any(min(abs(angle - other), 180 - abs(angle - other)) < 0.01 for other in unique):
+            unique.append(angle)
+    return len(unique)
 
 
 def painted_cells(points, region="whole"):
@@ -88,11 +108,6 @@ class KitchenPizza:
             placements[kind] = region_of(points)
         sauces = sorted(k for k, cells in self.coatings.items() if k != "cheese" and cells)
         cheese = self.coatings.get("cheese", [])
-        unique_angles = []
-        for raw_angle in self.cut_angles:
-            angle = raw_angle % 180
-            if not any(min(abs(angle - a), 180 - abs(angle - a)) < 0.01 for a in unique_angles):
-                unique_angles.append(angle)
         stage = self.location
         if stage == "preparation" and not self.spread:
             stage = "dough"
@@ -107,7 +122,7 @@ class KitchenPizza:
             "bake": None if not self.oven_passes else (
                 "normal" if self.oven_passes == 1 else "well_done" if self.oven_passes == 2 else "overcooked"),
             "oven_passes": self.oven_passes,
-            "cuts": 2 * len(unique_angles), "cut_angles": list(self.cut_angles),
+            "cuts": 2 * cut_lines(self.cut_angles), "cut_angles": list(self.cut_angles),
             "pieces": deepcopy(self.pieces), "coatings": deepcopy(self.coatings),
             "history": deepcopy(self.history),
         }
@@ -340,7 +355,6 @@ class Kitchen:
                 placed.append(self._point(*point, edible=True))
             self._stock("topping", kind, len(placed))
             pizza.pieces.extend({"kind": kind, "x": x, "y": y} for x, y in placed)
-            # One call is one action, so undo removes the whole set placed here.
             pizza.history.append({"action": "topping", "kind": kind, "count": len(placed)})
         elif tool in {"paint", "fill"}:
             self._preparation(pizza)
@@ -393,8 +407,6 @@ class Kitchen:
                     del pizza.coatings[last["key"]]
                 self._stock(last["item"], last["kind"], -last["cost"])
         elif tool == "bake":
-            # Baking time has no effect on the result, so one bake is one finished pass that
-            # lands on the cutting board. A pizza on the board can go back for a second pass.
             if not pizza.spread or pizza.location not in {"preparation", "cutting"}:
                 raise ToolError("Spread the dough and select a pizza ready for the oven")
             if any(p.location == "cutting" and p.id != pizza.id for p in self.pizzas.values()):

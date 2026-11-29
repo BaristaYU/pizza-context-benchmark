@@ -1,33 +1,33 @@
-"""English 100-item Q-SLATE set: executable references rebuilt from the stored Q, A and source.
+"""Rebuild the English 100 references from the order, answer and review record.
 
 ``benchmark_cases.jsonl`` holds the authored part of each case: the question, the wiki
-source it was taken from, the answer and the review record. ``scripts/select_english100.py``
-writes them from the wiki data. ``rebuild`` derives everything else from them and from the
-L drafts in ``english100_linguistics``: the initial state, the reference plan, its real
-execution in the kitchen, the reference evaluation, the difficulty record and the task
-input files. Running it twice gives the same files.
+source it was taken from, the answer, the review record and any approved L. ``rebuild``
+uses the L drafts in ``english100_linguistics`` for orders still under review. It generates
+the initial state, reference plan and replay, difficulty record and task inputs.
 """
 
 from copy import deepcopy
 import json
 import math
 from pathlib import Path
+import sys
 
 from .data_io import read_jsonl, write_jsonl
-from .english100_linguistics import NOTES as REVIEW_NOTES, draft as linguistics_draft
+from .english100_linguistics import DRAFTS, NOTES as REVIEW_NOTES, draft as linguistics_draft
 from .game import run_plan
 from .kitchen import GUIDE_POINTS, Kitchen, VERSION
+from .l_to_a import answer_from_form, same_answer
+from .linguistics_form import STAGES, validate as validate_form
+from .reasoning import validate_answer
 from .structure_difficulty import ocs, tier
 from .task_inputs import build_task_input
 
 
-DATASET_VERSION = "english100-v3-draft"
+DATASET_VERSION = "english100-v3"
 DATA = Path(__file__).resolve().parents[1] / "data" / "english100"
-# The 28 toppings of the wiki's current order list; event-only toppings in its archive are not stocked.
 TOPPINGS = ("pepperoni", "sausage", "mushroom", "olive", "onion", "bell_pepper", "anchovy", "basil", "bacon",
             "ham", "pineapple", "shrimp", "corn", "chicken", "eggplant", "jalapeno", "garlic", "tomato",
             "avocado", "truffle", "fig", "zucchini", "artichoke", "pumpkin", "duck", "peach", "apple", "scallop")
-AUTHORED_FIELDS = ("id", "question", "source", "answer", "review")
 REFERENCE_DEFAULTS = {"dough": "regular", "sauce_if_any": "tomato", "bake": "normal", "cuts": 6,
                       "topping_pieces_whole": 16, "topping_pieces_half": 8}
 
@@ -53,22 +53,26 @@ def plan_from_answer(answer, state):
     for index, pizza in enumerate(chosen["pizzas"], state["next_pizza_id"]):
         add("create", dough=pizza.get("dough", "regular"))
         add("spread", pizza=index)
-        for sauce in pizza["sauce"]:
+        sauce_regions = pizza.get("sauce_placement", {})
+        for sauce in pizza.get("sauce", sauce_regions):
             concrete = "tomato" if sauce == "any" else sauce
-            add("fill", pizza=index, item="sauce", kind=concrete, region=pizza.get("sauce_placement", {}).get(sauce, "whole"))
-        if pizza["cheese"]:
+            add("fill", pizza=index, item="sauce", kind=concrete, region=sauce_regions.get(sauce, "whole"))
+        if pizza.get("cheese", "cheese_placement" in pizza):
             add("fill", pizza=index, item="cheese", region=pizza.get("cheese_placement", "whole"))
-        for kind in pizza["toppings"]:
-            region = pizza.get("topping_placement", {}).get(kind, "whole")
-            quantity = pizza.get("topping_counts", {}).get(kind, 16 if region == "whole" else 8)
+        topping_regions = pizza.get("topping_placement", {})
+        topping_counts = pizza.get("topping_counts", {})
+        for kind in pizza.get("toppings", topping_regions | topping_counts):
+            region = topping_regions.get(kind, "whole")
+            quantity = topping_counts.get(kind, 16 if region == "whole" else 8)
             if isinstance(quantity, dict):
                 if quantity.keys() <= {"min", "max"}:
                     quantity = max(quantity.get("min", 1), min(quantity.get("max", 16), 16))
                 else:
                     raise ValueError("Reference planner needs integer or range quantities")
-            if type(quantity) is not int or quantity < 1:
-                raise ValueError("A required topping needs positive integer quantity")
-            # The default count fills the guide grid of the region; other counts go on a circle.
+            if type(quantity) is not int or quantity < 0:
+                raise ValueError("A topping quantity must be a nonnegative integer")
+            if quantity == 0:
+                continue
             guides = [p for p in GUIDE_POINTS if region == "whole" or (p[0] < 0) == (region == "left")]
             if quantity == len(guides):
                 points = guides
@@ -122,38 +126,129 @@ def difficulty_record(answer, previous=None):
             "ocs_breakdown": score["breakdown"], "lcs": lcs}
 
 
-def case_from_authored(row):
+REVIEW_STATUSES = ("draft", "approved")
+REVIEW_STATUS_FIELDS = ("status", "linguistics_status", "answer_status", "execution_status")
+REVIEW_FIELDS = (*REVIEW_STATUS_FIELDS, "reviewer", "notes", "flags")
+
+
+class EditConflict(ValueError):
+    pass
+
+
+def review_approved(case, field):
+    review = case.get("review", {})
+    return review.get(f"{field}_status", review.get("status")) == "approved"
+
+
+def validate_review(review):
+    if not isinstance(review, dict):
+        raise ValueError("review must be an object")
+    unknown = sorted(set(review) - set(REVIEW_FIELDS))
+    if unknown:
+        raise ValueError("Unknown review field: " + ", ".join(unknown))
+    if "status" not in review:
+        raise ValueError("review.status is required")
+    for field in REVIEW_STATUS_FIELDS:
+        if field in review and review[field] not in REVIEW_STATUSES:
+            raise ValueError(f"review.{field} must be 'draft' or 'approved', got {review[field]!r}")
+    pending = [field for field in ("linguistics_status", "answer_status") if review.get(field) == "draft"]
+    if review["status"] == "approved" and pending:
+        raise ValueError("review.status is 'approved' but " + ", ".join(f"review.{field}" for field in pending)
+                         + " is 'draft'")
+
+
+def draft_forms(key):
+    return dict(zip(STAGES, linguistics_draft(key)))
+
+
+def has_edited_linguistics(row):
+    stored = row.get("linguistics")
+    if stored is None or review_approved(row, "linguistics"):
+        return False
+    key = row["source"]["wiki_key"]
+    return key not in DRAFTS or stored != draft_forms(key)
+
+
+def checked_forms(forms, label):
+    if not isinstance(forms, dict) or set(forms) != set(STAGES):
+        raise ValueError(f"{label} needs initial and clarified forms")
+    return {stage: validate_form(forms[stage]) for stage in STAGES}
+
+
+def resolve_edits(conflicts, keep_edited=(), use_generated=()):
+    keep, generated = ({value} if isinstance(value, str) else set(value or ())
+                       for value in (keep_edited, use_generated))
+    if keep & generated:
+        raise ValueError("--keep-edited and --use-generated both name: " + ", ".join(sorted(keep & generated)))
+    unused = sorted((keep | generated) - {"all"} - set(conflicts))
+    if unused:
+        raise ValueError("There is no unapproved edit to resolve for: " + ", ".join(unused))
+    decisions = {}
+    for case_id in conflicts:
+        named = "keep" if case_id in keep else "generated" if case_id in generated else None
+        decisions[case_id] = named or ("keep" if "all" in keep else "generated" if "all" in generated else None)
+    unresolved = [case_id for case_id, decision in decisions.items() if decision is None]
+    if unresolved:
+        listed = "".join(f"\n  {case_id}: {'; '.join(conflicts[case_id])}" for case_id in unresolved)
+        raise EditConflict("Unapproved values differ from the generated ones. No files were changed." + listed
+                           + "\nSet the review status to 'approved', keep them as unapproved candidates with "
+                             "--keep-edited <ids|all>, or replace them with --use-generated <ids|all>.")
+    return decisions
+
+
+def case_from_authored(row, decision=None):
     key = row["source"]["wiki_key"]
     question = {k: row["question"][k] for k in ("language", "order_text", "clarification_text")}
-    question["difficulty"] = difficulty_record(row["answer"], row["question"].get("difficulty"))
+    answer = row["answer"]
     review = deepcopy(row["review"])
-    review["notes"] = REVIEW_NOTES.get(key, review.get("notes", ""))
+    review.setdefault("notes", REVIEW_NOTES.get(key, ""))
+    try:
+        validate_review(row["review"])
+        if review_approved(row, "linguistics"):
+            forms = checked_forms(row.get("linguistics"), "Approved L")
+        elif decision == "keep" and row.get("linguistics") is not None:
+            forms = checked_forms(row["linguistics"], "A kept L candidate")
+        elif decision != "generated" and has_edited_linguistics(row):
+            raise EditConflict("Unapproved L differs from the current draft")
+        else:
+            forms = draft_forms(key)
+        if review_approved(row, "answer"):
+            validate_answer(answer)
+            if review_approved(row, "linguistics") and not same_answer(answer_from_form(forms["clarified"]), answer):
+                raise ValueError("Approved clarified L and A disagree")
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"{row['id']}: {exc}") from exc
+    question["difficulty"] = difficulty_record(answer, row["question"].get("difficulty"))
     return complete_case({"id": row["id"], "environment_version": VERSION, "question": question,
                           "source": deepcopy(row["source"]), "state": make_initial_state(),
-                          "linguistics": dict(zip(("initial", "clarified"), linguistics_draft(key))),
-                          "answer": deepcopy(row["answer"]), "review": review})
+                          "linguistics": forms, "answer": answer, "review": review})
 
 
-def rebuild(output=DATA, progress=None):
-    """Regenerate every derived file of the English 100 set from its authored fields."""
-    output = Path(output)
-    authored = [{key: row[key] for key in AUTHORED_FIELDS} for row in read_jsonl(output / "benchmark_cases.jsonl")]
+def derived_files(authored, progress=None, *, keep_edited=(), use_generated=()):
+    conflicts = {}
+    for row in authored:
+        try:
+            validate_review(row.get("review"))
+            if has_edited_linguistics(row):
+                conflicts[row["id"]] = ["unapproved L differs from the current draft"]
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"{row['id']}: {exc}") from exc
+    decisions = resolve_edits(conflicts, keep_edited, use_generated)
     cases = []
     for row in authored:
-        cases.append(case_from_authored(row))
+        cases.append(case_from_authored(row, decisions.get(row["id"])))
         if progress is not None:
             progress(len(cases))
-    write_jsonl(output / "benchmark_cases.jsonl", cases)
-    write_jsonl(output / "questions.jsonl", [{"id": c["id"], **c["question"]} for c in cases])
-    write_task_inputs(cases, output)
     validation = {"count": len(cases), "outcomes_passed": len(cases),
                   "reference_pizzas": sum(len(c["answer"].get("alternatives", [c["answer"]])[0]["pizzas"]) for c in cases),
                   "reference_actions": sum(len(c["tool_calling"]) for c in cases),
                   "cases": [{"id": c["id"], "outcome_passed": True, "actions": len(c["tool_calling"]),
                              "ocs": c["question"]["difficulty"]["ocs"]} for c in cases]}
-    write_json(output / "validation.json", validation)
+    approved_count = sum(case["review"]["status"] == "approved" for case in cases)
+    approved = bool(cases) and approved_count == len(cases)
     manifest = {
-        "dataset_version": DATASET_VERSION, "language": "en", "count": len(cases),
+        "dataset_version": DATASET_VERSION if approved else f"{DATASET_VERSION}-draft",
+        "language": "en", "count": len(cases),
         "environment_version": VERSION, "reference_defaults": REFERENCE_DEFAULTS,
         "inventory": "Regular and wheat dough, tomato and pesto sauce, cheese and 28 toppings; 100 units of each.",
         "question_source": "Order and clarification lines from the Good Pizza, Great Pizza wiki (data/wiki); source.wiki_key locates each.",
@@ -167,30 +262,50 @@ def rebuild(output=DATA, progress=None):
         "difficulty": "question.difficulty holds the order-structure tier computed from A (ocs) and the annotators' "
                       "understanding difficulty before and after the clarification (lcs, null until labelled). "
                       "The cases were drawn 33/33/34 by ocs tier; see selection.json for the pool and reserves.",
-        "review_status": "draft", "approved_count": sum(c["review"]["status"] == "approved" for c in cases),
+        "review_status": "approved" if approved else "draft", "approved_count": approved_count,
     }
-    write_json(output / "manifest.json", manifest)
-    return cases
+    return {"benchmark_cases.jsonl": cases,
+            "questions.jsonl": [{"id": c["id"], **c["question"]} for c in cases],
+            **task_input_files(cases),
+            "validation.json": validation, "manifest.json": manifest}
 
 
-def write_task_inputs(cases, output):
-    directory = Path(output) / "inputs"
-    directory.mkdir(parents=True, exist_ok=True)
-    for name, task, clarified in (
-        ("nlu_initial", "NLU", False), ("nlu_clarified", "NLU", True),
-        ("reasoning_clarified", "Reasoning", True), ("planning", "Planning", False),
-        ("tool_use", "Tool Use", False), ("e2e", "E2E", False),
-    ):
-        write_jsonl(directory / f"{name}.jsonl", [{"case_id": c["id"], "model_input": build_task_input(c, task, clarified=clarified)}
-                                                 for c in cases])
+def task_input_files(cases):
+    return {f"inputs/{name}.jsonl": [{"case_id": c["id"], "model_input": build_task_input(c, task, clarified=clarified)}
+                                     for c in cases]
+            for name, task, clarified in (
+                ("nlu_initial", "NLU", False), ("nlu_clarified", "NLU", True),
+                ("reasoning_clarified", "Reasoning", True), ("planning", "Planning", False),
+                ("tool_use", "Tool Use", False), ("e2e", "E2E", False))}
+
+
+def rebuild(output=DATA, progress=None, *, authored=None, keep_edited=(), use_generated=()):
+    """Regenerate every derived file of the English 100 set from its authored fields."""
+    output = Path(output)
+    if authored is None:
+        authored = read_jsonl(output / "benchmark_cases.jsonl")
+    files = derived_files(authored, progress, keep_edited=keep_edited, use_generated=use_generated)
+    (output / "inputs").mkdir(parents=True, exist_ok=True)
+    for name, value in files.items():
+        (write_jsonl if name.endswith(".jsonl") else write_json)(output / name, value)
+    return files["benchmark_cases.jsonl"]
 
 
 def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description="Rebuild the derived English 100 files from Q, L and A")
     parser.add_argument("--output", type=Path, default=DATA)
+    parser.add_argument("--keep-edited", nargs="+", default=[], metavar="ID",
+                        help="Keep unapproved L that differs from the draft: case IDs or all")
+    parser.add_argument("--use-generated", nargs="+", default=[], metavar="ID",
+                        help="Replace unapproved L that differs with the current draft: case IDs or all")
     options = parser.parse_args(argv)
-    cases = rebuild(options.output, progress=lambda n: print(f"\r{n}/100", end="", flush=True))
+    try:
+        cases = rebuild(options.output, progress=lambda n: print(f"\r{n}/100", end="", flush=True),
+                        keep_edited=options.keep_edited, use_generated=options.use_generated)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print(f"\nRebuilt {len(cases)} cases; every reference execution passed.")
     return 0
 

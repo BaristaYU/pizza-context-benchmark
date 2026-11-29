@@ -33,8 +33,8 @@ def run_plan(plan, requirements, initial_state=None):
             "execution": environment.execution(), "score": result}
 
 
-ROOT = Path(__file__).resolve().parent.parent
-SAMPLES = load_jsonl(ROOT / "data/samples/benchmark_cases_fixed_recipes.jsonl")
+LEGACY = Path(__file__).resolve().parents[1] / "legacy"
+SAMPLES = load_jsonl(LEGACY / "data/samples/benchmark_cases_fixed_recipes.jsonl")
 BY_ID = {row["id"]: row for row in SAMPLES}
 REFERENCES = {row["id"]: row["execution"] for row in SAMPLES}
 
@@ -57,7 +57,7 @@ class ExecutionTests(unittest.TestCase):
                 self.assertTrue(evaluate(row["answer"], actual)["passed"])
 
     def test_source_fields_and_stable_links(self):
-        sources = load_jsonl(ROOT / "data/samples/question_fixed_recipes.jsonl")
+        sources = load_jsonl(LEGACY / "data/samples/question_fixed_recipes.jsonl")
         source_index = {row["id"]: row for row in sources}
         for row in sources:
             self.assertEqual(set(row), {"id", "difficulty", "language", "order_text", "clarification_text", "recipe_text"})
@@ -73,7 +73,7 @@ class ExecutionTests(unittest.TestCase):
         expected.update({name.lower(): row[name] for name in ("state", "linguistics", "answer", "tool_calling")})
         for name, value in expected.items():
             with self.subTest(template=name):
-                directory = ROOT / "schemas" if name == "benchmark_case" else ROOT / "schemas/Q-SLATE"
+                directory = LEGACY / "schemas" if name == "benchmark_case" else LEGACY / "schemas/Q-SLATE"
                 actual = json.loads((directory / f"{name}_schema.json").read_text(encoding="utf-8"))
                 self.assertEqual(actual, value)
 

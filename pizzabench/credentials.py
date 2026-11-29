@@ -8,16 +8,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 KEY_FILE = ROOT / "configs" / "api_keys.local.json"
 
-PROVIDERS = ("gemini", "openai", "anthropic", "mistral", "vllm")
 ENVIRONMENT = {"gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY",
-               "mistral": "MISTRAL_API_KEY",
                "vllm": "VLLM_API_KEY"}
-# A key file may name a provider by service, by model family or by environment variable.
-ALIASES = {"gemini": ("gemini", "google", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
-           "openai": ("openai", "gpt", "OPENAI_API_KEY", "GPT_API_KEY"),
-           "anthropic": ("anthropic", "claude", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY"),
-           "mistral": ("mistral", "MISTRAL_API_KEY"),
-           "vllm": ("vllm", "VLLM_API_KEY")}
+PROVIDERS = tuple(ENVIRONMENT)
+ALIASES = {"gemini": ("pizza_gemini_api", "gemini", "google", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+           "openai": ("pizza_gpt_api", "openai", "gpt", "OPENAI_API_KEY", "GPT_API_KEY"),
+           "anthropic": ("pizza_claude_api", "anthropic", "claude", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY"),
+           "vllm": ("pizza_vllm_api", "vllm", "VLLM_API_KEY")}
 
 
 class CredentialError(ValueError):

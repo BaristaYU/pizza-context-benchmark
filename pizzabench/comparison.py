@@ -1,7 +1,10 @@
 """Compare real saved runs without mixing cohorts or latest and cumulative data."""
+from collections import Counter
 from datetime import datetime
 from html import escape
 from urllib.parse import urlsplit
+
+from .batch import case_attempted
 
 
 def compare_summaries(summaries):
@@ -35,21 +38,36 @@ def compare_summaries(summaries):
         warnings.append('통제변수 지문이 없는 실행이 있습니다. 같은 프롬프트·도구·환경·채점·생성 설정·요청 간격·예산인지 증명할 수 없어 공통 성능을 산출하지 않습니다.')
     elif len(set(control_fingerprints)) != 1:
         warnings.append('통제변수 지문이 다릅니다. 데이터 외 프롬프트·도구·환경·채점·생성 설정·간격·예산도 같아야 공정 비교할 수 있습니다.')
-    # The control fingerprint covers shared experiment conditions; service settings stay visible.
     service_fingerprints = [summary.get('service_fingerprint') or summary.get('run_manifest', {}).get('service_fingerprint') for summary in summaries]
     if len(summaries) >= 2 and len(set(service_fingerprints)) > 1:
         warnings.append('서비스별 API·생성 설정이 다릅니다. 프롬프트·도구·환경·채점·예산은 같아도 생성 옵션 차이를 함께 해석하세요. 각 실행의 model_settings를 확인할 수 있습니다.')
+    records = [summary.get('data') or summary.get('run_manifest', {}).get('data') for summary in summaries]
+    if any(record is None for record in records):
+        warnings.append('데이터 버전과 검수 기록이 없는 실행이 있습니다. 승인 범위를 이 비교에서 확인할 수 없습니다.')
+    if len({bool((record or {}).get('official')) for record in records}) > 1:
+        warnings.append('공식 실행과 공식이 아닌 실행이 섞여 있습니다. 비교 결과를 공식 결과로 사용하지 마세요.')
+    if len({(record['dataset'].get('version'), record['dataset'].get('sha256')) for record in records if record}) > 1:
+        warnings.append('실행마다 기록된 데이터 버전이 다릅니다.')
     if not common_selected:
         warnings.append('모든 실행에 공통으로 선택된 문항이 없습니다.')
     if not common_completed:
         warnings.append('모든 실행에서 완료 선언까지 도달한 공통 문항이 없습니다. 공통 완료 성공률은 0%가 아니라 산출 불가입니다.')
     comparable = len(summaries) >= 2 and all(fingerprints) and len(set(fingerprints)) == 1 and bool(common_completed) and all(control_fingerprints) and len(set(control_fingerprints)) == 1
     runs = []
-    for summary, rows in zip(summaries, indexed):
+    for summary, rows, record in zip(summaries, indexed, records):
         values = list(rows.values())
-        attempted = sum(row.get('termination') != 'not_run' for row in values)
-        completed = sum(row.get('termination') == 'finished' for row in values)
-        passed = sum(row.get('termination') != 'not_run' and bool(row.get('passed')) for row in values)
+        termination_counts = Counter(row.get('termination') for row in values)
+        attempted_rows = [
+            row for row in values if row.get('attempted', case_attempted(row.get('termination')))
+        ]
+        attempted = len(attempted_rows)
+        completed = termination_counts['finished']
+        passed = sum(bool(row.get('passed')) for row in attempted_rows)
+        ineligible_attempts = sum(
+            row.get('attempt_count', 0) for row in values if row.get('termination') == 'ineligible'
+        )
+        recorded_attempts = summary.get('attempt_records')
+        attempt_records = attempted if recorded_attempts is None else recorded_attempts - ineligible_attempts
         common_passed = sum(bool(rows[case_id].get('passed')) for case_id in common_completed)
         cumulative_tokens = summary.get('cumulative_tokens', summary.get('tokens', {}))
         if isinstance(cumulative_tokens, dict): cumulative_tokens = cumulative_tokens.get('total', 0)
@@ -57,18 +75,23 @@ def compare_summaries(summaries):
                      'model': summary.get('model', 'unknown'), 'source_directory': summary.get('source_directory'),
                      'report_href': summary.get('report_href'), 'selected': len(values), 'attempted': attempted,
                      'completed': completed, 'passed': passed,
-                     'api_errors': sum(row.get('termination') == 'api_error' for row in values),
-                     'not_run': len(values)-attempted,
+                     'api_errors': termination_counts['api_error'],
+                     'model_refusals': termination_counts['model_refusal'],
+                     'not_run': termination_counts['not_run'], 'ineligible': termination_counts['ineligible'],
                      'latest_success_rate_attempted': passed/attempted if attempted else None,
                      'common_completed': len(common_completed), 'common_completed_passed': common_passed,
                      'common_completed_success_rate': common_passed/len(common_completed) if comparable else None,
                      'cumulative_requests': summary.get('cumulative_requests', summary.get('requests', 0)),
                      'cumulative_tokens': cumulative_tokens,
                      'cumulative_elapsed_seconds': summary.get('cumulative_elapsed_seconds', summary.get('elapsed_seconds', 0)),
-                     'attempt_records': summary.get('attempt_records', attempted),
+                     'attempt_records': attempt_records,
                      'control_fingerprint': summary.get('control_fingerprint'), 'dataset_fingerprint': summary.get('dataset_fingerprint'),
                      'service_fingerprint': summary.get('service_fingerprint'), 'model_settings': summary.get('model_settings', {}),
-                     'cumulative_cost_usd': summary.get('cumulative_cost_usd')})
+                     'cumulative_cost_usd': summary.get('cumulative_cost_usd'),
+                     'official': None if record is None else record['official'],
+                     'dataset': None if record is None else record['dataset'],
+                     'selection_review': None if record is None else {
+                         key: value for key, value in record['selection'].items() if key != 'approvals'}})
     return {'created_at': datetime.now().astimezone().isoformat(timespec='seconds'),
             'run_count': len(runs), 'common_selected_case_ids': common_selected,
             'common_completed_case_ids': common_completed, 'comparable': bool(comparable),
@@ -82,13 +105,20 @@ def render_comparison(comparison):
     for run in comparison['runs']:
         model = esc(run['model'])
         href = run.get('report_href')
-        # Only CLI-generated relative paths or file/http links can become links.
         if href and urlsplit(str(href)).scheme.lower() in {'', 'file', 'http', 'https'}:
             model = f'<a href="{esc(href)}">{model}</a>'
-        rows.append(f'''<tr><td><strong>{esc(run['provider'])}</strong><small>{model}</small></td>
+        ineligible = run.get('ineligible', 0)
+        ineligible_label = f'<small>대체 조건 미충족 {esc(ineligible)}</small>' if ineligible else ''
+        if run.get('model_refusals'):
+            ineligible_label += f"<small>모델 거절 {esc(run['model_refusals'])}</small>"
+        review = run.get('selection_review')
+        data_label = '데이터 검수 기록 없음' if review is None else (
+            f"{'공식' if run.get('official') else '비공식'} · {(run.get('dataset') or {}).get('version') or '버전 기록 없음'}"
+            f" · L/A 승인 {review['both_approved']}/{review['cases']}")
+        rows.append(f'''<tr><td><strong>{esc(run['provider'])}</strong><small>{model}</small><small>{esc(data_label)}</small></td>
 <td>{run['selected']} / {run['attempted']} / {run['completed']}</td>
 <td>{run['passed']} / {run['attempted']}<small>{pct(run['latest_success_rate_attempted'])}</small></td>
-<td>{run['api_errors']}<small>미실행 {run['not_run']}</small></td>
+<td>{run['api_errors']}<small>미실행 {run['not_run']}</small>{ineligible_label}</td>
 <td>{pct(run['common_completed_success_rate'])}<small>성공 {run['common_completed_passed']} / 공통 완료 {run['common_completed']}</small></td>
 <td>{run['cumulative_requests']:,}<small>시도 이력 {run['attempt_records']}</small></td>
 <td>{run['cumulative_tokens']:,}</td><td>{run['cumulative_elapsed_seconds']:.2f}초</td><td>{'—' if run.get('cumulative_cost_usd') is None else f"${run['cumulative_cost_usd']:.4f}"}</td></tr>''')

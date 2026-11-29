@@ -1,4 +1,4 @@
-"""Gemini, OpenAI and Anthropic tool-calling adapters over the standard library.
+"""Gemini, OpenAI, Anthropic and vLLM tool-calling adapters over the standard library.
 
 Each session exposes the same two calls so the runner stays provider independent:
 ``ask(prompt, tools)`` returns the requested actions with token usage, and
@@ -13,18 +13,13 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-PROVIDERS = {"gemini": "Gemini", "openai": "OpenAI", "anthropic": "Anthropic",
-             "mistral": "Mistral", "vllm": "vLLM 로컬 서버"}
+PROVIDERS = {"gemini": "Gemini", "openai": "OpenAI", "anthropic": "Anthropic", "vllm": "vLLM 로컬 서버"}
 ENDPOINTS = {"gemini": "https://generativelanguage.googleapis.com/v1beta",
              "openai": "https://api.openai.com/v1",
              "anthropic": "https://api.anthropic.com/v1",
-             # OpenAI-compatible chat services carried over from main.
-             "mistral": "https://api.mistral.ai/v1",
-             # A vLLM server started by the user; the address comes from configs or --base-url.
              "vllm": "http://localhost:8000/v1"}
 ANTHROPIC_VERSION = "2023-06-01"
 REQUEST_TIMEOUT = 60
-# Gemini accepts a subset of JSON Schema; unknown keywords are rejected outright.
 GEMINI_SCHEMA_KEYS = {"type", "description", "enum", "items", "properties", "required",
                       "minimum", "maximum", "minItems", "maxItems", "nullable"}
 
@@ -48,14 +43,18 @@ class RequestPacer:
         self.interval = float(interval)
         self.last_started = None
 
+    def delay(self):
+        if self.last_started is None:
+            return 0.0
+        return max(0.0, self.interval - (time.monotonic() - self.last_started))
+
     def wait(self, stop=None):
         stop = stop or Event()
         if stop.is_set():
             raise CancelledRequest()
-        if self.last_started is not None:
-            remaining = self.interval - (time.monotonic() - self.last_started)
-            if remaining > 0 and stop.wait(remaining):
-                raise CancelledRequest()
+        remaining = self.delay()
+        if remaining > 0 and stop.wait(remaining):
+            raise CancelledRequest()
         if stop.is_set():
             raise CancelledRequest()
         self.last_started = time.monotonic()
@@ -116,7 +115,10 @@ def gemini_schema(value):
     return schema
 
 
-OPAQUE_FIELDS = {"signature", "thoughtSignature", "encrypted_content", "data"}
+OPAQUE_FIELDS = {"signature", "thoughtSignature", "encrypted_content", "data", "fallback_credit_token"}
+REFUSAL_DETAILS = ("type", "category", "explanation")
+GEMINI_BLOCKED_FINISH_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY",
+                                 "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION", "ESCALATION"}
 
 
 def readable(value):
@@ -155,12 +157,24 @@ def usage_record(provider, raw):
             "total": received + (raw.get("output_tokens") or 0), "raw": raw}
 
 
+def gemini_block(feedback, candidate):
+    feedback = feedback if isinstance(feedback, dict) else {}
+    if feedback.get("blockReason") not in (None, "", "BLOCK_REASON_UNSPECIFIED"):
+        source, keys = feedback, ("blockReason", "blockReasonMessage", "safetyRatings")
+    elif candidate.get("finishReason") in GEMINI_BLOCKED_FINISH_REASONS:
+        source, keys = candidate, ("finishReason", "finishMessage", "safetyRatings")
+    else:
+        return None
+    return {"type": "refusal", **{key: source[key] for key in keys if key in source}}
+
+
 class GeminiSession:
     provider = "gemini"
 
-    def __init__(self, key, model, *, timeout=REQUEST_TIMEOUT, reasoning_effort=None):
+    def __init__(self, key, model, *, timeout=REQUEST_TIMEOUT, reasoning_effort=None, seed=None):
         self.key, self.model, self.timeout = key, model, timeout
         self.reasoning_effort = reasoning_effort
+        self.seed = seed
         self.history, self.pending, self.last_output = [], [], {}
         self.settings = {"provider": "Gemini", "api": "generateContent", "transport": "Python urllib",
                          "request_timeout_ms": timeout * 1000, "retry_attempts": 1,
@@ -181,29 +195,49 @@ class GeminiSession:
             declarations.append(declaration)
         return declarations
 
-    def ask(self, prompt, tools):
+    def ask(self, prompt, tools, *, image=None):
         if not self.history:
             self.history.append({"role": "user", "parts": [{"text": prompt}]})
         body = {"contents": self.history,
-                # Visibility only: thought summaries come back; the thinking itself is unchanged.
                 "generationConfig": {"thinkingConfig": {"includeThoughts": True}}}
+        if self.seed is not None:
+            body["generationConfig"]["seed"] = self.seed
         if tools:
             body["tools"] = [{"functionDeclarations": self.declarations(tools)}]
             body["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
         if self.reasoning_effort:
             body["generationConfig"]["thinkingConfig"]["thinkingLevel"] = self.reasoning_effort
+        if image is not None:
+            latest = self.history[-1]
+            parts = list(latest["parts"])
+            blob = {"mimeType": "image/png", "data": image}
+            if parts and "functionResponse" in parts[-1]:
+                response = parts[-1]["functionResponse"]
+                parts[-1] = {"functionResponse": {**response,
+                    "response": {**response["response"], "screen": {"$ref": "kitchen.png"}},
+                    "parts": [{"inlineData": {**blob, "displayName": "kitchen.png"}}]}}
+            else:
+                parts.append({"inlineData": blob})
+            body["contents"] = [*self.history[:-1], {**latest, "parts": parts}]
         value = request_json(self.url("generateContent"), {"x-goog-api-key": self.key}, body, timeout=self.timeout)
         candidates = value.get("candidates") or []
-        content = (candidates[0] or {}).get("content") if candidates else None
+        candidate = (candidates[0] or {}) if candidates else {}
+        blocked = gemini_block(value.get("promptFeedback"), candidate)
+        content = candidate.get("content")
         if not content:
-            raise ProviderError(None, "No model response")
-        # Store the content exactly as returned so thought signatures survive the next turn.
-        self.history.append(content)
+            if blocked is None:
+                raise ProviderError(None, "No model response")
+            content = {}
+        else:
+            self.history.append(content)
         parts = content.get("parts") or []
-        self.pending = [part["functionCall"] for part in parts if part.get("functionCall")]
+        self.pending = [] if blocked else [part["functionCall"] for part in parts if part.get("functionCall")]
         self.last_output = {"reasoning": "\n\n".join(p["text"] for p in parts if p.get("thought") and p.get("text")),
                             "text": "\n".join(p["text"] for p in parts if not p.get("thought") and p.get("text")),
-                            "raw": readable(content), "reasoning_scope": "summary"}
+                            "raw": readable(content), "reasoning_scope": "summary",
+                            "stop_reason": candidate.get("finishReason") or (blocked or {}).get("blockReason")}
+        if blocked:
+            self.last_output.update(refused=True, stop_details=blocked)
         actions = [{"tool": call.get("name"), "args": dict(call.get("args") or {})} for call in self.pending]
         return actions, usage_record("gemini", value.get("usageMetadata"))
 
@@ -211,12 +245,15 @@ class GeminiSession:
         if not self.pending:
             self.history.append({"role": "user", "parts": [{"text": idle or "{}"}]})
             return
-        parts = [{"functionResponse": {"name": call.get("name"), "response": result}}
-                 for call, result in zip(self.pending, results)]
+        parts = []
+        for call, result in zip(self.pending, results):
+            response = {"name": call.get("name"), "response": result}
+            if call.get("id") is not None:
+                response["id"] = call["id"]
+            parts.append({"functionResponse": response})
         self.history.append({"role": "user", "parts": parts})
 
     def count_tokens(self, prompt, tools):
-        # countTokens accepts tools only inside a full generateContentRequest.
         request = {"model": f"models/{self.model}", "contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         if tools:
             request["tools"] = [{"functionDeclarations": self.declarations(tools)}]
@@ -228,27 +265,35 @@ class GeminiSession:
         self.key = ""
 
 
-class ChatSession:
-    """Chat Completions, used by the OpenAI-compatible services and by vLLM."""
+class VLLMSession:
+    """A local model using vLLM's OpenAI-compatible Chat Completions API.
 
-    provider = None
+    Send the configured sampling and chat template options. Preserve the reasoning
+    returned in assistant messages for templates that use it on subsequent turns.
+    """
 
-    def __init__(self, key, model, *, timeout=REQUEST_TIMEOUT, max_output_tokens=None):
+    provider = "vllm"
+    reasoning_fields = ("reasoning_content", "reasoning")
+
+    def __init__(self, key, model, *, timeout=REQUEST_TIMEOUT, max_output_tokens=None, base_url=None,
+                 sampling=None, chat_template_kwargs=None, seed=None):
         self.key, self.model, self.timeout = key, model, timeout
         self.max_output_tokens = max_output_tokens
-        self.base_url = ENDPOINTS[self.provider]
+        self.base_url = (base_url or ENDPOINTS[self.provider]).rstrip("/")
+        self.sampling = dict(sampling or {})
+        if seed is not None:
+            self.sampling["seed"] = seed
+        self.seed = self.sampling.get("seed")
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self.history, self.pending, self.last_output = [], [], {}
-        self.settings = {"provider": PROVIDERS[self.provider], "api": "chat/completions", "transport": "Python urllib",
+        self.settings = {"provider": PROVIDERS[self.provider], "api": "chat/completions (vLLM)",
+                         "transport": "Python urllib", "base_url": self.base_url, "sampling": self.sampling,
+                         "chat_template_kwargs": self.chat_template_kwargs,
                          "request_timeout_ms": timeout * 1000, "retry_attempts": 1,
-                         "generation_parameters": "model defaults; parallel_tool_calls=true"}
-
-    reasoning_fields = ()
+                         "generation_parameters": "model card sampling; parallel_tool_calls=true"}
 
     def headers(self):
-        return {"Authorization": "Bearer " + self.key}
-
-    def extra_body(self):
-        return {}
+        return {"Authorization": "Bearer " + self.key} if self.key else {}
 
     def declarations(self, tools):
         return [{"type": "function",
@@ -256,7 +301,7 @@ class ChatSession:
                               "parameters": spec.get("parameters") or {"type": "object", "properties": {}}}}
                 for spec in tools]
 
-    def ask(self, prompt, tools):
+    def ask(self, prompt, tools, *, image=None):
         if not self.history:
             self.history.append({"role": "user", "content": prompt})
         body = {"model": self.model, "messages": self.history, "stream": False}
@@ -264,21 +309,33 @@ class ChatSession:
             body.update(tools=self.declarations(tools), tool_choice="auto", parallel_tool_calls=True)
         if self.max_output_tokens:
             body["max_completion_tokens"] = self.max_output_tokens
-        body.update(self.extra_body())
+        body.update(self.sampling)
+        if self.chat_template_kwargs:
+            body["chat_template_kwargs"] = self.chat_template_kwargs
+        if image is not None:
+            latest = self.history[-1]
+            is_user = latest["role"] == "user"
+            url = f"data:image/png;base64,{image}"
+            content = [{"type": "text", "text": latest["content"] if is_user else "Current kitchen screen"},
+                       {"type": "image_url", "image_url": {"url": url}}]
+            history = self.history[:-1] if is_user else self.history
+            body["messages"] = [*history, {"role": "user", "content": content}]
         value = request_json(self.base_url + "/chat/completions", self.headers(), body, timeout=self.timeout)
         choices = value.get("choices") or []
         if not choices:
             raise ProviderError(None, "No model response")
-        message = dict(choices[0].get("message") or {})
+        choice = choices[0]
+        message = dict(choice.get("message") or {})
         calls = message.get("tool_calls") or []
         entry = {"role": "assistant", "content": message.get("content")}
-        reasoning = next((message[field] for field in ("reasoning_content", "reasoning") if message.get(field)), "")
+        reasoning = next((message[field] for field in self.reasoning_fields if message.get(field)), "")
         for field in self.reasoning_fields:
             if message.get(field):
                 entry[field] = message[field]
         self.last_output = {"reasoning": reasoning if isinstance(reasoning, str) else "",
                             "text": message.get("content") or "", "raw": readable(message),
-                            "reasoning_scope": "full" if self.provider == "vllm" else "summary"}
+                            "reasoning_scope": "full",
+                            "stop_reason": choice.get("finish_reason")}
         if calls:
             entry["tool_calls"] = calls
         self.history.append(entry)
@@ -330,13 +387,15 @@ class OpenAISession:
                          "generation_parameters": "model defaults; parallel_tool_calls=true; store=false",
                          "reasoning_visibility": "summary auto, encrypted reasoning resent" if self.reasoning else "none",
                          "reasoning_effort": reasoning_effort or "model default"}
+        if max_output_tokens is not None:
+            self.settings["max_output_tokens"] = max_output_tokens
 
     def declarations(self, tools):
         return [{"type": "function", "name": spec["name"], "description": spec.get("description", ""),
                  "parameters": spec.get("parameters") or {"type": "object", "properties": {}}}
                 for spec in tools]
 
-    def ask(self, prompt, tools):
+    def ask(self, prompt, tools, *, image=None):
         if not self.history:
             self.history.append({"role": "user", "content": prompt})
         body = {"model": self.model, "input": self.history, "store": False}
@@ -349,20 +408,37 @@ class OpenAISession:
             body["include"] = ["reasoning.encrypted_content"]
         if self.max_output_tokens:
             body["max_output_tokens"] = self.max_output_tokens
+        if image is not None:
+            latest = self.history[-1]
+            field = "output" if latest.get("type") == "function_call_output" else "content"
+            content = [{"type": "input_text", "text": latest[field]},
+                       {"type": "input_image", "image_url": f"data:image/png;base64,{image}", "detail": "high"}]
+            body["input"] = [*self.history[:-1], {**latest, field: content}]
         value = request_json(ENDPOINTS["openai"] + "/responses", {"Authorization": "Bearer " + self.key},
                              body, timeout=self.timeout)
         output = value.get("output")
+        filtered = (value.get("status") == "incomplete"
+                    and (value.get("incomplete_details") or {}).get("reason") == "content_filter")
         if not isinstance(output, list):
-            raise ProviderError(None, "No model response")
+            if not filtered:
+                raise ProviderError(None, "No model response")
+            output = []
         self.history.extend(output)
-        self.pending = [item for item in output if item.get("type") == "function_call"]
+        refusals = [part.get("refusal") or "" for item in output if item.get("type") == "message"
+                    for part in item.get("content") or [] if part.get("type") == "refusal"]
+        blocked = {**({"refusal": "\n".join(refusals)} if refusals else {}),
+                   **({"incomplete_reason": "content_filter"} if filtered else {})}
+        self.pending = [] if blocked else [item for item in output if item.get("type") == "function_call"]
         summaries = [part.get("text", "") for item in output if item.get("type") == "reasoning"
                      for part in item.get("summary") or []]
         texts = [part.get("text", "") for item in output if item.get("type") == "message"
                  for part in item.get("content") or [] if part.get("type") == "output_text"]
         self.last_output = {"reasoning": "\n\n".join(s for s in summaries if s),
                             "text": "\n".join(s for s in texts if s), "raw": readable(output),
-                            "reasoning_scope": "summary"}
+                            "reasoning_scope": "summary",
+                            "stop_reason": (value.get("incomplete_details") or {}).get("reason") or value.get("status")}
+        if blocked:
+            self.last_output.update(refused=True, stop_details={"type": "refusal", **blocked})
         actions = []
         for call in self.pending:
             arguments = call.get("arguments")
@@ -383,45 +459,6 @@ class OpenAISession:
 
     def close(self):
         self.key = ""
-
-
-class MistralSession(ChatSession):
-    """Mistral's free Experiment plan can run the benchmark: 1 request per second and a
-    monthly token allowance. Groq and OpenRouter were removed because their free daily
-    limits cannot finish one benchmark run."""
-
-    provider = "mistral"
-
-
-class VLLMSession(ChatSession):
-    """A local model behind vLLM's OpenAI-compatible server.
-
-    Sampling and chat-template options come from the model's card and are sent
-    explicitly, so the record shows the values the server used. The reasoning text vLLM
-    returns is kept in the assistant message, which lets templates such as Qwen3.6's
-    ``preserve_thinking`` show it again on later turns.
-    """
-
-    provider = "vllm"
-    reasoning_fields = ("reasoning_content", "reasoning")
-
-    def __init__(self, key, model, *, base_url=None, sampling=None, chat_template_kwargs=None, **options):
-        super().__init__(key, model, **options)
-        self.base_url = (base_url or ENDPOINTS["vllm"]).rstrip("/")
-        self.sampling = dict(sampling or {})
-        self.chat_template_kwargs = dict(chat_template_kwargs or {})
-        self.settings.update(api="chat/completions (vLLM)", base_url=self.base_url, sampling=self.sampling,
-                             chat_template_kwargs=self.chat_template_kwargs,
-                             generation_parameters="model card sampling; parallel_tool_calls=true")
-
-    def headers(self):
-        return {"Authorization": "Bearer " + self.key} if self.key else {}
-
-    def extra_body(self):
-        body = dict(self.sampling)
-        if self.chat_template_kwargs:
-            body["chat_template_kwargs"] = self.chat_template_kwargs
-        return body
 
 
 class AnthropicSession:
@@ -449,29 +486,43 @@ class AnthropicSession:
                  "input_schema": spec.get("parameters") or {"type": "object", "properties": {}}}
                 for spec in tools]
 
-    def ask(self, prompt, tools):
+    def ask(self, prompt, tools, *, image=None):
         if not self.history:
             self.history.append({"role": "user", "content": prompt})
         body = {"model": self.model, "max_tokens": self.max_output_tokens, "messages": self.history,
-                # Visibility only: summaries instead of empty thinking text; thinking is unchanged.
                 "thinking": {"type": "adaptive", "display": "summarized"}}
         if tools:
             body.update(tools=self.declarations(tools), tool_choice={"type": "auto"})
         if self.effort:
             body["output_config"] = {"effort": self.effort}
+        if image is not None:
+            latest = self.history[-1]
+            picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image}}
+            if isinstance(latest["content"], str):
+                content = [{"type": "text", "text": latest["content"]}, picture]
+            else:
+                *previous, result = latest["content"]
+                content = [*previous, {**result, "content": [{"type": "text", "text": result["content"]}, picture]}]
+            body["messages"] = [*self.history[:-1], {**latest, "content": content}]
         value = request_json(ENDPOINTS["anthropic"] + "/messages", self.headers(), body, timeout=self.timeout)
         content = value.get("content")
+        refused = value.get("stop_reason") == "refusal"
         if not isinstance(content, list):
-            raise ProviderError(None, "No model response")
-        if value.get("stop_reason") == "refusal":
-            raise ProviderError(None, "Model declined the request (stop_reason=refusal)")
-        # Thinking blocks must return unchanged on the next request, so keep the content as sent.
+            if not refused:
+                raise ProviderError(None, "No model response")
+            content = []
+        if image is not None:
+            self.history[-1] = body["messages"][-1]
         self.history.append({"role": "assistant", "content": content})
-        self.pending = [block for block in content if block.get("type") == "tool_use"]
+        self.pending = [] if refused else [block for block in content if block.get("type") == "tool_use"]
         self.last_output = {"reasoning": "\n\n".join(b.get("thinking", "") for b in content
                                                        if b.get("type") == "thinking" and b.get("thinking")),
                             "text": "\n".join(b.get("text", "") for b in content if b.get("type") == "text"),
-                            "raw": readable(content), "reasoning_scope": "summary"}
+                            "raw": readable(content), "reasoning_scope": "summary", "stop_reason": value.get("stop_reason")}
+        if refused:
+            details = value.get("stop_details")
+            self.last_output.update(refused=True, stop_details=(
+                {key: details[key] for key in REFUSAL_DETAILS if key in details} if isinstance(details, dict) else None))
         actions = [{"tool": block.get("name"), "args": dict(block.get("input") or {})} for block in self.pending]
         return actions, usage_record("anthropic", value.get("usage"))
 
@@ -505,8 +556,10 @@ class PacedSession:
         self.model = session.model
         self.settings = {**session.settings, "request_interval_seconds": pacer.interval}
 
-    def ask(self, prompt, tools):
+    def ask(self, prompt, tools, *, image=None):
         self.pacer.wait(self.stop)
+        if image is not None:
+            return self.session.ask(prompt, tools, image=image)
         return self.session.ask(prompt, tools)
 
     @property
@@ -528,16 +581,33 @@ class PacedSession:
 
 
 SESSIONS = {"gemini": GeminiSession, "openai": OpenAISession, "anthropic": AnthropicSession,
-            "mistral": MistralSession, "vllm": VLLMSession}
+            "vllm": VLLMSession}
 KEYLESS = {"vllm"}
+SEED_BITS = {"gemini": 32, "vllm": 64}
 
 
-def create_session(provider, key, model, *, pacer=None, stop=None, **options):
+def create_session(provider, key, model, *, pacer=None, stop=None, seed=None, **options):
     if provider not in SESSIONS:
         raise ValueError(f"Unsupported provider: {provider}")
     if not key and provider not in KEYLESS:
         raise ValueError(f"No API key for {provider}")
-    return PacedSession(SESSIONS[provider](key, model, **options), pacer or RequestPacer(3), stop)
+    if seed is not None and type(seed) is not int:
+        raise ValueError("Seed must be an integer.")
+    bits = SEED_BITS.get(provider)
+    supported = bits is not None
+    if supported and seed is not None:
+        options["seed"] = seed
+    session = SESSIONS[provider](key, model, **options)
+    value = getattr(session, "seed", None) if supported else None
+    if value is not None and (type(value) is not int or not -(2 ** (bits - 1)) <= value < 2 ** (bits - 1)):
+        session.close()
+        raise ValueError(f"{provider} seed must be a signed {bits}-bit integer.")
+    if provider == "vllm" and value == -1:
+        value = None
+    status = "unsupported" if not supported else ("configured" if value is not None else "provider_default")
+    paced = PacedSession(session, pacer or RequestPacer(3), stop)
+    paced.settings["sampling_seed"] = {"requested": seed, "value": value, "status": status}
+    return paced
 
 
 def list_models(provider, key, *, timeout=REQUEST_TIMEOUT, base_url=None):
@@ -552,7 +622,7 @@ def list_models(provider, key, *, timeout=REQUEST_TIMEOUT, base_url=None):
                              method="GET", timeout=timeout)
         return sorted(model["name"].removeprefix("models/") for model in value.get("models") or []
                       if "generateContent" in (model.get("supportedGenerationMethods") or []))
-    if provider in {"openai", "mistral"}:
+    if provider == "openai":
         value = request_json(ENDPOINTS[provider] + "/models", {"Authorization": "Bearer " + key},
                              method="GET", timeout=timeout)
         return sorted(model["id"] for model in value.get("data") or [] if isinstance(model.get("id"), str))

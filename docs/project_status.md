@@ -1,6 +1,6 @@
 # Data, Tech 인수인계
 
-이 프로젝트는 고객의 피자 주문을 읽고, 제작 조건을 정하고, 계획을 세워 실제로 만드는 과정에서 LLM의 능력을 평가한다. Data 파트는 어떤 주문에 무엇을 정답으로 인정할지 정한다. Tech 파트는 그 주문을 모델에게 주고 결과를 채점하는 프로그램을 만든다. 아래 내용은 2026-11-26 기준이다.
+이 프로젝트는 고객의 피자 주문을 읽고, 제작 조건을 정하고, 계획을 세워 실제로 만드는 과정에서 LLM의 능력을 평가한다. Data 파트는 어떤 주문에 무엇을 정답으로 인정할지 정한다. Tech 파트는 그 주문을 모델에게 주고 결과를 채점하는 프로그램을 만든다. 아래 내용은 2026-11-29 기준이다.
 
 ## Data 파트
 
@@ -36,16 +36,23 @@ GUI(`python -m pizzabench.game`)와 CLI(`python -m pizzabench.game_cli`)는 같�
 
 ### 모델 실행
 
-모델은 지시문 없이 CLI의 ready 이벤트(주문, 상태, 메뉴)와 도구 명세만 받고 스스로 주문을 처리한다. Gemini, OpenAI, Anthropic API와 Mistral, vLLM으로 띄운 로컬 모델을 지원한다. GUI의 AI 막대에서 한 문항 또는 100문항 전체를 실행하고, `scripts/run_benchmark.py`로 같은 일괄 실행을 명령행에서 할 수 있다. 실행 전에 비용을 추정하고, 실행마다 통제변수 지문을 저장해 같은 조건의 실행끼리만 비교한다. 자세한 내용은 [모델 실행](model_runs.md)에 있다.
+모델은 지시문 없이 CLI의 ready 이벤트(주문, 상태, 메뉴)와 도구 명세만 받고 스스로 주문을 처리한다. Gemini, OpenAI, Anthropic API와 vLLM으로 띄운 로컬 모델을 지원한다. GUI의 AI 막대에서 한 문항 또는 100문항 전체를 실행하고, `scripts/run_benchmark.py`로 같은 일괄 실행을 명령행에서 할 수 있다. 실행 전에 비용을 추정하고, 실행마다 통제변수 지문을 저장해 같은 조건의 실행끼리만 비교한다. 자세한 내용은 [모델 실행](model_runs.md)에 있다.
 
 독립 Reasoning은 `--task reasoning`으로 실행한다. 재확인까지 반영한 참조 L과 메뉴를 입력으로 받아 A를 한 번 생성한다. 생성된 A의 형식과 조건을 검사하고 문항별 응답, 조건 차이, 형식 오류와 집계를 JSON으로 저장한다. [Reasoning 실행과 채점](model_runs.md#독립-reasoning-평가)
 
-### 다음 작업
+독립 NLU는 최초 주문과 재확인까지 본 주문을 별도로 채점한다. Planning은 후보 행동 계획을 초기 주방에서 재생해 첫 실행 오류와 최종 조건을 기록한다. Tool Use는 참조 호출 이행을, Computer Use는 제작 전용 Tk 창의 제스처로 수행한 제작 단계를 채점한다. 저장된 실행은 문항 ID별로 모아 실패 근거를 볼 수 있다. [독립 평가와 실패 분석](model_runs.md#nlu와-planning-평가)
 
-1. 팀원의 L 작성 결과를 받아 `scripts/compare_linguistics.py`로 초안과 비교하고 Ground Truth를 확정한다. `--write-difficulty`로 이해 난이도를 데이터에 저장하고, 비율이 치우치면 예비 주문으로 문항을 바꾼다.
-2. NLU에서 Q로부터 모델이 작성한 L을 `linguistics_form.compare`로 채점한다. Planning에서 모델이 참조 A와 초기 S로 작성한 T를 재생하고, 실행 가능 여부와 A 충족, 제출을 검사한다.
-3. 실패한 문항을 단계별로 모아 보는 실패 분석 리포트를 만든다.
-4. Computer Use 모드를 설계한다. 서비스별 화면 조작 도구와 화면 조작이 가능한 로컬 모델을 같은 Tk 창에 연결한다.
+단계 연결형 E2E는 모델이 생성한 L과 A를 다음 호출에 이어 주고, 생성한 T를 로컬 주방에서 재생한다. Q와 초기 S로 실행하며 최종 채점에 참조 A를 사용한다. 문항별로 각 단계의 응답과 중단 지점을 저장한다. [단계 연결형 E2E](model_runs.md#단계-연결형-e2e)
+
+정답 대체 실험은 저장된 단계 연결형 E2E를 기준으로 L, A, T 중 하나를 참조값으로 바꾼다. 앞 단계 출력을 재사용하고, 같은 문항의 통과 변화와 회복·악화 건수를 집계한다. [정답 대체 실험](model_runs.md#정답-대체-실험)
+
+### 공식 평가 준비
+
+개발과 파일럿에서는 주문과 위키 레시피로 작성한 현재 A를 사용한다. Planning, Tool Use, Computer Use와 두 E2E 모드는 L 작성 결과를 기다리지 않고 검증할 수 있다. 독립 NLU와 Reasoning은 개발용 L 초안을 쓴다.
+
+팀원 검수가 끝나면 `scripts/compare_linguistics.py`로 L 초안과 작성 결과를 비교해 확정하고, 주문·재확인 문장·위키 레시피와 대조해 A도 확인한다. `--write-difficulty`로 합의한 이해 난이도를 저장한다. 비율을 조정하려면 검수할 예비 주문으로 문항을 교체한다. 이전 도구의 결과는 실제 배포본과 대조해 같은 주문에 연결한다. [작성 결과와 승인 절차](linguistics_form.md#초안과-ground-truth)
+
+L/A 승인과 데이터 재생성을 마치면 `--official`로 공식 평가를 시작한다. 모델 요청 전에 선택한 문항의 승인 상태와 파생 파일을 확인하며, 실행 결과에 실제 승인 범위를 저장한다. vLLM은 실험에 사용할 서버 주소와 모델 ID를 연결한 뒤 한 문항에서 확인한다. [공식 평가 시작 순서](model_runs.md#공식-평가-시작-순서)
 
 ## 작업을 시작할 때
 
@@ -53,12 +60,20 @@ Python 3.10 이상과 Tkinter가 필요하다. 저장소 루트에서 다음 명
 
 ```powershell
 python -m unittest discover -s tests
-python -m pizzabench.english100
 python -m pizzabench.game_cli --list-cases
 ```
 
-코드는 제작 상태를 관리하는 `pizzabench/kitchen.py`, 주문과 채점을 묶는 `game.py`, 도구 통신을 담당하는 `game_cli.py`부터 읽는다. 주문 충족은 `grading.py`, 계획 이행은 `execution_eval.py`, 모델 실행은 `ai_runner.py`와 `providers.py`에 있다.
+Q·A·검수 기록을 수정했으면 `python -m pizzabench.english100`으로 영어 100문항의 파생 파일을 갱신한다. [데이터 파일 안내](../data/README.md)
 
-`environment.py`의 `PizzaEnvironment`는 토핑의 개수와 영역을 받는 이 프로젝트의 제작 API `0.2`를 구현한다. `data/samples/`의 10건은 공개 위키 주문을 바탕으로 만든 테스트 샘플이며, `schemas/`에는 같은 샘플의 JSON 예시가 있다. 현재 영어 100문항은 토핑 위치를 좌표로 받는 `mock-kitchen-4`에서 실행한다. 현재 주방도 `environment.py`에서 기본 재료 목록과 공통 도구 오류를 가져온다.
+| 작업 | 실행 경로와 코드 |
+| --- | --- |
+| 주방과 채점 | `pizzabench/kitchen.py`, `game.py`, `game_cli.py`에서 상태와 도구를 다루고, `grading.py`, `execution_eval.py`에서 조건과 계획 이행을 확인한다 |
+| 모델 평가 | `scripts/run_benchmark.py`에서 시작한다. `pizzabench/batch_engine.py`가 시도 이력을 관리하고, `ai_runner.py`, `providers.py`가 모델 요청을 처리한다 |
+| 단계별 평가 | `pizzabench/nlu.py`, `reasoning.py`, `planning.py`, `computer_use.py`에 각 실행 규칙이 있으며, `staged_e2e.py`, `reference_substitution.py`가 단계 연결과 대체 조건을 다룬다 |
+| 검수와 결과 분석 | `scripts/build_l_annotator.py`, `compare_linguistics.py`가 L 검수를 지원한다. `scripts/analyze_failures.py`, `compare_runs.py`는 저장된 평가 결과를 분석한다 |
+
+L 작성 도구의 배포물은 `dist/`에, 모델 실행 결과와 보고서는 컴퓨터별로 설정한 결과 디렉터리에 둔다. [결과 디렉터리](model_runs.md#실행-결과-디렉터리)
+
+현재 영어 100문항은 토핑 위치를 좌표로 받는 `mock-kitchen-4`에서 실행한다. `pizzabench/environment.py`에서 기본 재료 목록과 공통 도구 오류를 가져온다. 토핑 개수와 영역을 받는 기존 `PizzaEnvironment` `0.2` 구현, 샘플 10건과 JSON 예시는 [legacy](../legacy/README.md)에 있다. 회귀 테스트에서 이전 기록이 그대로 재생되는지 확인한다.
 
 기능별 작업 브랜치에서 진행하고, 공유하는 필드나 채점 의미를 바꿀 때는 관련 문서와 테스트를 함께 갱신한다.

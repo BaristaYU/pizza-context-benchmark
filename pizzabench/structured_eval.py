@@ -32,7 +32,7 @@ def format_error(message):
 
 
 def run_case(case, session, *, task, scoring_version, prompt_for, assess, input_stage=None,
-             stop=None, max_cost_usd=None, config=None):
+             stop=None, max_cost_usd=None, config=None, before_request=None):
     started = monotonic()
     report = {"case_id": case["id"], "task": task, "scoring_version": scoring_version,
               "model": session.model, "provider": session.provider,
@@ -42,11 +42,15 @@ def run_case(case, session, *, task, scoring_version, prompt_for, assess, input_
     if input_stage is not None:
         report["input_stage"] = input_stage
     if stop is not None and stop.is_set():
-        report["termination"] = "cancelled"
+        limit = "cancelled"
     elif max_cost_usd is not None and max_cost_usd <= 0:
-        report["termination"] = "cost_limit"
+        limit = "cost_limit"
     else:
         prompt = prompt_for(case)
+        limit = before_request() if before_request else None
+    if limit:
+        report["termination"] = limit
+    else:
         report.update(requests=1, prompt_characters=len(prompt))
         try:
             actions, usage = session.ask(prompt, [])
@@ -57,8 +61,12 @@ def run_case(case, session, *, task, scoring_version, prompt_for, assess, input_
         else:
             output = session.last_output
             text = output.get("text")
-            report.update(termination="finished", response_text=text, raw_reply=output.get("raw"), usage=[usage])
-            report.update(assess(case, text, actions=actions))
+            report.update(termination="finished", response_text=text, raw_reply=output.get("raw"),
+                          stop_reason=output.get("stop_reason"), usage=[usage])
+            if output.get("refused"):
+                report.update(termination="model_refusal", stop_details=output.get("stop_details"))
+            else:
+                report.update(assess(case, text, actions=actions))
     report["cost"] = ai_runner.cost_of(report["usage"], session.provider, session.model, config)
     report["elapsed_seconds"] = round(monotonic() - started, 3)
     return report

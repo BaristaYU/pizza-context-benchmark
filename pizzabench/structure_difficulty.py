@@ -82,7 +82,6 @@ def ocs(answer):
     return min((_score(order) for order in answer.get("alternatives", [answer])), key=lambda s: s["raw"])
 
 
-# Three levels fitted to the English 100 spread: raw 0-1, 2-3 and 4 or more (39, 47 and 14 orders).
 TIERS = {"O0": "하", "O1": "중", "O2": "상", "O3": "상", "O4": "상"}
 
 

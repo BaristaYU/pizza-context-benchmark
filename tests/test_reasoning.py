@@ -7,11 +7,18 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from pizzabench.data_io import read_json, write_jsonl
+from pizzabench import l_to_a
+from pizzabench.data_io import read_json, read_jsonl, write_jsonl
+from pizzabench.english100 import plan_from_answer
+from pizzabench.game import run_plan
+from pizzabench.grading import evaluate
 from pizzabench.l_to_a import answer_from_form
 from pizzabench.linguistics_form import from_ticks
 from pizzabench.reasoning import AnswerFormatError, SCORING_VERSION, parse_answer, score_response
 from scripts import run_benchmark
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReasoningScoringTests(unittest.TestCase):
@@ -45,6 +52,88 @@ class ReasoningScoringTests(unittest.TestCase):
         self.assertTrue(score["passed"])
         _, score = score_response(expected_choices, json.dumps(actual))
         self.assertEqual(score["differences"]["alternatives"]["missing"], [alternative])
+
+
+class ReasoningEquivalenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = [case for case in read_jsonl(ROOT / "data/english100/benchmark_cases.jsonl")
+                     if "alternatives" not in case["answer"]]
+
+    def find(self, condition):
+        for case in self.cases:
+            for index, pizza in enumerate(case["answer"]["pizzas"]):
+                if condition(pizza):
+                    return case, index
+        self.fail("No reference pizza meets the condition")
+
+    @staticmethod
+    def changed(answer, index, change):
+        value = deepcopy(answer)
+        change(value["pizzas"][index])
+        return value
+
+    def test_scoring_version_marks_the_new_equivalences(self):
+        self.assertEqual(SCORING_VERSION, "reasoning-a-v2")
+
+    def test_spellings_the_kitchen_grader_cannot_tell_apart_pass(self):
+        symmetric = lambda pizza: "allow_half_swap" not in pizza
+        variants = {
+            "explicit false": (symmetric, lambda pizza: pizza.update(allow_half_swap=False)),
+            "swap of a symmetric pizza": (symmetric, lambda pizza: pizza.update(allow_half_swap=True)),
+            "empty counts": (symmetric, lambda pizza: pizza.update(topping_counts={})),
+            "empty topping placement left out": (lambda pizza: pizza.get("toppings") == [],
+                                                 lambda pizza: pizza.pop("topping_placement")),
+            "empty sauce placement added": (lambda pizza: pizza.get("sauce") == [],
+                                            lambda pizza: pizza.update(sauce_placement={})),
+        }
+        other_execution = self.cases[-1]["execution"]
+        for name, (condition, change) in variants.items():
+            with self.subTest(name):
+                case, index = self.find(condition)
+                variant = self.changed(case["answer"], index, change)
+                written, score = score_response(case["answer"], json.dumps(variant))
+                self.assertEqual(score["status"], "passed", score)
+                self.assertEqual(written, variant)
+                _, reverse = score_response(variant, json.dumps(case["answer"]))
+                self.assertTrue(reverse["passed"])
+                for execution in (case["execution"], other_execution):
+                    self.assertEqual(evaluate(variant, execution)["passed"],
+                                     evaluate(case["answer"], execution)["passed"])
+
+    def test_an_asymmetric_half_keeps_true_and_false_apart(self):
+        case, index = self.find(lambda pizza: pizza.get("allow_half_swap") is True)
+        reference = case["answer"]
+        for change in (lambda pizza: pizza.update(allow_half_swap=False), lambda pizza: pizza.pop("allow_half_swap")):
+            directed = self.changed(reference, index, change)
+            _, score = score_response(reference, json.dumps(directed))
+            self.assertEqual(score["status"], "condition_mismatch")
+            mirrored = {**directed, "pizzas": [l_to_a._mirror(pizza) for pizza in directed["pizzas"]]}
+            execution = run_plan(case, plan_from_answer(mirrored, case["state"]))["execution"]
+            self.assertTrue(evaluate(reference, execution)["passed"])
+            self.assertFalse(evaluate(directed, execution)["passed"])
+        swapped = {**reference, "pizzas": [l_to_a._mirror(pizza) for pizza in reference["pizzas"]]}
+        _, score = score_response(reference, json.dumps(swapped))
+        self.assertTrue(score["passed"])
+
+    def test_omitting_a_constraint_stays_different_from_stating_it(self):
+        constraints = {"toppings": [], "sauce": [], "cheese": False, "dough": "regular", "cuts": 6,
+                       "bake": "normal", "cheese_placement": "whole"}
+        for field, value in constraints.items():
+            with self.subTest(field):
+                free = {"pizza_count": 1, "pizzas": [{}]}
+                stated = {"pizza_count": 1, "pizzas": [{field: value}]}
+                for expected, actual in ((free, stated), (stated, free)):
+                    _, score = score_response(expected, json.dumps(actual))
+                    self.assertEqual(score["status"], "condition_mismatch")
+
+    def test_ill_formed_spellings_remain_format_errors(self):
+        for field, value in (("allow_half_swap", "false"), ("allow_half_swap", None), ("allow_half_swap", 0),
+                             ("sauce_placement", None), ("sauce_placement", []), ("topping_counts", [])):
+            with self.subTest(field=field, value=value):
+                text = json.dumps({"pizza_count": 1, "pizzas": [{field: value}]})
+                answer, score = score_response({"pizza_count": 1, "pizzas": [{}]}, text)
+                self.assertEqual((answer, score["status"]), (None, "format_error"))
 
 
 class ReasoningCliTests(unittest.TestCase):

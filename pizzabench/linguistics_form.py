@@ -18,7 +18,9 @@ regular order on the wiki can be written on the form; ``tests/test_wiki_orders.p
 this.
 """
 
+import hashlib
 from itertools import permutations
+import json
 
 
 FORM_VERSION = "l-form-v3"
@@ -41,7 +43,6 @@ SAUCE_CHEESE = {
     "no_cheese": ("치즈 빼기", "No cheese"),
 }
 
-# Options of which at most one is true; none true means the default.
 SINGLE_CHOICES = (
     {"title": "도우", "default": "일반 도우(기본)", "keys": ("wheat_dough",)},
     {"title": "조각 수", "default": "6조각(기본)",
@@ -104,6 +105,11 @@ GUIDE = """Fill the order form for each pizza. Tick only what the customer asks 
 - Write one pizza entry per pizza to make, after any arithmetic in the order: three pizzas are three entries. Their order does not matter.
 - For a half-and-half pizza, set half_and_half and give two sides; which half is first does not matter. Options for the whole pizza go in both sides.
 - Leave out other people's preferences and small talk. There is no free-text field."""
+
+
+def order_fingerprint(order_text, clarification_text):
+    shown = json.dumps([order_text, clarification_text], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(shown.encode("utf-8")).hexdigest()
 
 
 class FormError(ValueError):
@@ -197,7 +203,6 @@ def compare(expected, actual):
         if match is not None:
             remaining.pop(match)
             continue
-        # No exact match: report against the closest remaining pizza.
         closest = min(range(len(remaining)), key=lambda i: len(_pizza_differences(wanted, remaining[i])))
         differences += [f"pizza {index} {item}" for item in _pizza_differences(wanted, remaining.pop(closest))]
     return {"passed": not differences, "form_error": None, "differences": differences}

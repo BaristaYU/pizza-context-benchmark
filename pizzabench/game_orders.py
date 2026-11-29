@@ -4,6 +4,8 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
+from .kitchen import require_current_environment
+
 
 PRACTICE = [
     {
@@ -47,13 +49,15 @@ def load_orders(path=None):
         for line in path.read_text(encoding="utf-8-sig").splitlines():
             if line.strip():
                 case = json.loads(line)
+                require_current_environment(case)
                 order = {"id": case["id"], "label": case["id"].rsplit("_", 1)[-1],
                          "question": case["question"], "answer": case["answer"]}
-                if "state" in case and case["state"].get("environment_version", "").startswith("mock-kitchen-"):
+                if case.get("state") is not None:
                     order["state"] = case["state"]
-                if "environment_version" in case and case["environment_version"].startswith("mock-kitchen-"):
-                    if "state" not in order:
-                        raise ValueError(f"Missing kitchen state: {case['id']}")
+                elif case.get("environment_version") is not None:
+                    raise ValueError(f"Missing kitchen state: {case['id']}")
+                if "review" in case:
+                    order["review"] = case["review"]
                 orders.append(order)
     elif path is not None:
         raise ValueError(f"Order file not found: {path}")

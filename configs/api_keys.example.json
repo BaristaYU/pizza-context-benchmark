@@ -1,7 +1,6 @@
 {
-  "GEMINI_API_KEY": "",
-  "OPENAI_API_KEY": "",
-  "ANTHROPIC_API_KEY": "",
-  "MISTRAL_API_KEY": "",
-  "VLLM_API_KEY": ""
+  "pizza_gpt_api": "",
+  "pizza_gemini_api": "",
+  "pizza_claude_api": "",
+  "pizza_vllm_api": ""
 }
