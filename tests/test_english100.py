@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 from pizzabench import english100, english100_selection as selection, wiki_orders
 from pizzabench.data_io import read_json, read_jsonl, write_jsonl
-from pizzabench.english100 import (EditConflict, case_from_authored, complete_case, make_initial_state, rebuild,
-                                   review_approved)
+from pizzabench.english100 import (EditConflict, case_from_authored, complete_case, draft_forms, make_initial_state,
+                                   rebuild, review_approved)
 from pizzabench.english100_linguistics import DRAFTS
 from pizzabench.game import GameSession
 from pizzabench.game_orders import load_orders
@@ -32,6 +32,13 @@ def snapshot(folder):
             for path in sorted(Path(folder).rglob("*")) if path.is_file()}
 
 
+def as_draft(case):
+    value = deepcopy(case)
+    value["linguistics"] = draft_forms(value["source"]["wiki_key"])
+    value["review"].update(status="draft", linguistics_status="draft", answer_status="draft")
+    return value
+
+
 def reviewed_copy(case):
     revised = deepcopy(case)
     revised["linguistics"] = {"initial": from_ticks(": olive"), "clarified": from_ticks("slices_4 : pepperoni sausage")}
@@ -46,6 +53,7 @@ class English100Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.cases = read_jsonl(DATA / "benchmark_cases.jsonl")
+        cls.drafts = [as_draft(case) for case in cls.cases]
 
     def test_rebuild_reproduces_every_stored_file(self):
         with TemporaryDirectory() as directory:
@@ -66,7 +74,7 @@ class English100Tests(unittest.TestCase):
 
     def test_rebuild_keeps_approved_l_a_and_publishes_review_status(self):
         first = reviewed_copy(self.cases[3])
-        second = deepcopy(self.cases[0])
+        second = deepcopy(self.drafts[0])
         second["review"].update(status="draft", linguistics_status="draft", answer_status="draft")
         with TemporaryDirectory() as directory:
             target = Path(directory)
@@ -154,7 +162,7 @@ class English100Tests(unittest.TestCase):
         self.assertTrue(review_approved(fields, "linguistics") and review_approved(fields, "answer"))
 
     def test_unapproved_l_is_never_replaced_without_a_choice(self):
-        rows = deepcopy(self.cases[:3])
+        rows = deepcopy(self.drafts[:3])
         candidate = {"initial": from_ticks(": olive"), "clarified": from_ticks(": fig")}
         rows[1]["linguistics"] = candidate
         case_id = rows[1]["id"]
@@ -178,10 +186,10 @@ class English100Tests(unittest.TestCase):
             stored = read_jsonl(target / "inputs/reasoning_clarified.jsonl")[1]["model_input"]["linguistics"]
             self.assertEqual(stored, candidate["clarified"])
             replaced = rebuild(target, use_generated="all")
-            self.assertEqual(replaced[1]["linguistics"], self.cases[1]["linguistics"])
+            self.assertEqual(replaced[1]["linguistics"], self.drafts[1]["linguistics"])
 
     def test_draft_updates_new_cases_and_partial_approval(self):
-        rows = deepcopy(self.cases[:3])
+        rows = deepcopy(self.drafts[:3])
         del rows[2]["linguistics"]
         key = rows[0]["source"]["wiki_key"]
         with TemporaryDirectory() as directory, patch.dict(DRAFTS, {key: ((": olive",), (": olive",))}):
@@ -191,19 +199,19 @@ class English100Tests(unittest.TestCase):
             self.assertEqual(list(target.iterdir()), [])
             cases = rebuild(target, authored=rows, use_generated=[rows[0]["id"]])
         self.assertEqual(cases[0]["linguistics"]["initial"], from_ticks(": olive"))
-        self.assertEqual(cases[2]["linguistics"], self.cases[2]["linguistics"])
+        self.assertEqual(cases[2]["linguistics"], self.drafts[2]["linguistics"])
 
-        only_l, only_a = deepcopy(self.cases[:2])
+        only_l, only_a = deepcopy(self.drafts[:2])
         only_l["linguistics"] = {"initial": from_ticks(": fig"), "clarified": from_ticks(": duck")}
         only_l["review"]["linguistics_status"] = "approved"
         only_a["review"]["answer_status"] = "approved"
         with TemporaryDirectory() as directory:
             cases = rebuild(directory, authored=[only_l, only_a])
         self.assertEqual(cases[0]["linguistics"], only_l["linguistics"])
-        self.assertEqual(cases[1]["linguistics"], self.cases[1]["linguistics"])
+        self.assertEqual(cases[1]["linguistics"], self.drafts[1]["linguistics"])
 
     def test_rebuild_command_explains_a_conflict_and_how_to_resolve_it(self):
-        rows = deepcopy(self.cases[:1])
+        rows = deepcopy(self.drafts[:1])
         rows[0]["linguistics"]["initial"] = from_ticks(": olive")
         with TemporaryDirectory() as directory:
             target = Path(directory)
@@ -219,7 +227,7 @@ class English100Tests(unittest.TestCase):
             self.assertEqual(read_jsonl(target / "benchmark_cases.jsonl")[0]["linguistics"], rows[0]["linguistics"])
 
     def test_selection_keeps_unapproved_edits_only_on_request(self):
-        rows = deepcopy(self.cases)
+        rows = deepcopy(self.drafts)
         rows[0]["linguistics"]["initial"] = from_ticks(": olive")
         rows[1]["answer"]["pizzas"][0]["cuts"] = 8
         first, second, third = (rows[index]["id"] for index in range(3))
@@ -260,10 +268,10 @@ class English100Tests(unittest.TestCase):
             code, errors = run("--use-generated", first, "--keep-edited", second)
             self.assertEqual(code, 0, errors)
             after = read_jsonl(target / "benchmark_cases.jsonl")
-            self.assertEqual(after[0]["linguistics"], self.cases[0]["linguistics"])
+            self.assertEqual(after[0]["linguistics"], self.drafts[0]["linguistics"])
             self.assertEqual(after[1]["answer"], rows[1]["answer"])
 
-            changed = deepcopy(self.cases)
+            changed = deepcopy(self.drafts)
             changed[2] = reviewed_copy(changed[2])
             changed[2]["question"]["order_text"] = "The saved review belongs to this older wording."
             write_jsonl(target / "benchmark_cases.jsonl", changed)
@@ -279,7 +287,7 @@ class English100Tests(unittest.TestCase):
             after = read_jsonl(target / "benchmark_cases.jsonl")[2]
             self.assertEqual(after["question"]["order_text"], self.cases[2]["question"]["order_text"])
             self.assertEqual((after["review"]["status"], after["linguistics"], after["answer"]),
-                             ("draft", self.cases[2]["linguistics"], self.cases[2]["answer"]))
+                             ("draft", self.drafts[2]["linguistics"], self.drafts[2]["answer"]))
 
     def test_drop_accepts_only_selected_wiki_keys(self):
         record = read_json(DATA / "selection.json")

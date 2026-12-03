@@ -16,7 +16,7 @@ from pizzabench.comparison import compare_summaries, render_comparison
 from pizzabench.controls import build_controls
 from pizzabench.data_io import read_json, read_jsonl, write_jsonl
 from pizzabench.dataset_record import check_official, run_record
-from pizzabench.english100 import rebuild
+from pizzabench.english100 import draft_forms, rebuild
 from pizzabench.environment import ToolError
 from pizzabench.failure_report import load_run
 from pizzabench.game import GameSession
@@ -39,6 +39,16 @@ def approved_rows():
         row["review"].update(status="approved", linguistics_status="approved", answer_status="approved",
                              reviewer="reviewer-marker", notes="REVIEW_NOTE_MARKER")
     return rows
+
+
+def draft_dataset(folder):
+    rows = deepcopy(read_jsonl(DATA)[:len(IDS)])
+    for row in rows:
+        row["linguistics"] = draft_forms(row["source"]["wiki_key"])
+        row["review"].update(status="draft", linguistics_status="draft", answer_status="draft")
+    folder = Path(folder) / "draft"
+    rebuild(folder, authored=rows)
+    return folder / "benchmark_cases.jsonl"
 
 
 def approved_dataset(folder):
@@ -114,7 +124,10 @@ class DatasetRecordTests(unittest.TestCase):
                         self.assertIn("L/A 승인 2문항", render_html(summary))
 
     def test_draft_pilots_and_custom_cases_remain_usable_and_say_what_they_are(self):
-        draft = run_record(orders(DATA), DATA)
+        with TemporaryDirectory() as directory:
+            path = draft_dataset(directory)
+            draft = run_record(orders(path), path)
+            summary = play(orders(path), Path(directory) / "run")["summary"]
         self.assertEqual(draft["dataset"]["version"], "english100-v3-draft")
         self.assertEqual((draft["selection"]["review_status"], draft["selection"]["both_approved"]), ("draft", 0))
         partial = approved_rows()
@@ -123,8 +136,6 @@ class DatasetRecordTests(unittest.TestCase):
         unknown = run_record([{"id": "custom"}])
         self.assertEqual(unknown["dataset"], {"file": None, "sha256": None, "version": None, "review_status": None})
         self.assertEqual(unknown["selection"]["review_status"], "unknown")
-        with TemporaryDirectory() as directory:
-            summary = play(orders(DATA), Path(directory) / "run")["summary"]
         self.assertEqual((summary["passed"], summary["data"]["selection"]["review_status"]), (2, "draft"))
 
     def test_a_record_for_other_cases_and_an_unofficial_baseline_are_refused(self):
@@ -185,10 +196,11 @@ class OfficialGateTests(unittest.TestCase):
 
     def test_draft_data_stops_before_keys_requests_or_result_folders(self):
         with TemporaryDirectory() as directory:
+            path = draft_dataset(directory)
             output = Path(directory) / "run"
             for task in ("e2e", "nlu", "tool-use", "staged-e2e", "planning", "reasoning"):
                 with self.subTest(task):
-                    code, errors, _, calls = self.official_cli("--task", task, "--cases", IDS[0],
+                    code, errors, _, calls = self.official_cli("--task", task, "--data", path, "--cases", IDS[0],
                                                                "--output-dir", output)
                     self.assertEqual((code, calls), (2, 0))
                     self.assertIn("승인", errors)

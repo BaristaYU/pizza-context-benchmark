@@ -1,5 +1,5 @@
 {
-  "dataset_version": "english100-v3-draft",
+  "dataset_version": "english100-v3",
   "language": "en",
   "count": 100,
   "environment_version": "mock-kitchen-4",
@@ -17,6 +17,6 @@
   "answer_policy": "Only requirements stated in the order or implied by a named recipe or category are imposed. Unspecified cuts, bake, dough and exact topping counts are omitted from Answer. Reference defaults apply to T/E only.",
   "execution_trace": "Actual call records with repeated pizza-shaped responses reduced to id/stage/location; final_state preserves the full physical state.",
   "difficulty": "question.difficulty holds the order-structure tier computed from A (ocs) and the annotators' understanding difficulty before and after the clarification (lcs, null until labelled). The cases were drawn 33/33/34 by ocs tier; see selection.json for the pool and reserves.",
-  "review_status": "draft",
-  "approved_count": 0
+  "review_status": "approved",
+  "approved_count": 100
 }

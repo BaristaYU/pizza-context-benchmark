@@ -56,7 +56,7 @@ L은 공개된 주문에서 이해한 요청을 선택지로 남긴다. 예를 �
 
 ## 초안과 Ground Truth
 
-assistant가 100문항의 `initial`과 `clarified`를 작성한 초안은 `pizzabench/english100_linguistics.py`에 있고, 데이터 생성 시 `benchmark_cases.jsonl`의 `linguistics`로 들어간다. 초안은 위키 데이터 안의 위치(`source.wiki_key`)로 문항과 연결된다. 테스트는 `clarified` 초안이 메뉴를 거쳐 그 문항의 A와 같은 정답으로 이어지는지 확인한다(`pizzabench/l_to_a.py`). 초안은 정답이 아니며, 팀원의 독립 작성 결과와 비교해 Ground Truth를 정한다.
+`pizzabench/english100_linguistics.py`의 최초·재확인 초안은 위키 위치(`source.wiki_key`)에 연결된다. 현재 공식 데이터 `english100-v3`는 숙련자와 입문자의 100문항 독립 작성본을 대조해 확정한 컨센서스 L과 이해 난이도를 사용한다. 생성기는 승인된 재확인 L을 메뉴로 변환한 A와 문항의 A를 비교한다. [익명 작성본과 판정 근거](annotation_consensus.md)
 
 팀원은 초안과 정답을 보지 않는 작성 도구로 문항지를 푼다. 도구는 Python만 설치되어 있으면 추가 설치 없이 실행되는 파일 하나이며, 다음 명령으로 만든다.
 
@@ -66,7 +66,7 @@ python scripts/build_l_annotator.py --output dist/L_annotator_v3
 
 새로 배포할 때는 `dist/L_annotator_v3.zip`을 전달한다. 이미 작성 중인 팀원은 처음 받은 도구에서 이어서 작성한다. 나중에 그 결과를 가져올 수 있도록 처음 배포한 ZIP도 보관한다. `dist/`는 Git에서 제외된다. 압축을 풀고 `실행하기.bat`을 더블클릭해 이름을 적고 시작한다. 문항마다 손님의 첫 말만 듣고 ① 첫 주문서를 작성하고, "네?"를 눌러 다시 들은 말이 나타나면 ② 주문서를 작성한다. ②는 ①의 내용에서 시작한다. 이해 난이도(하, 중, 상)는 ① 첫 말만 들었을 때와 ② 다시 들은 뒤를 따로 고르고 "저장하고 다음"을 누른다. 문항은 드롭다운에서 고른다.
 
-문항 순서는 문항 번호를 따른다. 번호는 구조 난이도 하, 중, 상을 번갈아 붙였으므로 1~50번과 51~100번에 구조 난이도가 고르게 나뉜다. 두 팀원이 50문항씩 나누어 작성하며 팀원 간 일치도는 재지 않는다. 난이도는 도구에 보이지 않는다.
+문항 순서는 문항 번호를 따른다. 번호는 구조 난이도 하, 중, 상을 번갈아 붙였다. 작성자는 첫 주문과 재확인의 이해 난이도를 각각 고른다.
 
 결과는 도구 폴더의 `L_결과_<이름>.json` 하나에 저장된다. "저장하고 다음"으로 끝낸 문항은 `answers`에 들어가고, 작성 중인 문항은 다른 문항으로 옮길 때, 창을 닫을 때, 30초마다 `drafts`에 들어간다. 파일은 임시 파일에 쓴 뒤 바꿔치기하므로 저장 도중 꺼져도 이전 내용이 남는다. 같은 이름으로 다시 시작하면 작성 중이던 문항, 없으면 아직 안 한 첫 문항을 연다. 드롭다운에는 문항마다 완료나 작성 중이 표시된다.
 
@@ -80,7 +80,7 @@ python scripts/build_l_annotator.py --output dist/L_annotator_v3
  "drafts": {}, "retired": []}
 ```
 
-받은 결과 파일은 `data/english100/l_annotations/`에 두고 초안과 비교한다. 비교 대상은 완료한 `answers` 중 문항 ID와 공개 주문 두 문장이 현재 문항과 일치하는 답이다. `order_fingerprint`는 이 두 문장의 식별값이다. 자료에서 교체된 문항이 있으면 보고서에 제외한 답의 ID를 표시한다.
+공개하는 작성본은 역할명으로 익명처리해 `data/english100/l_annotations/`에 둔다. 현재 두 독립 작성본과 컨센서스는 모두 v3 결과 형식이다. 비교 대상은 완료한 `answers` 중 문항 ID와 공개 주문 두 문장이 현재 문항과 일치하는 답이다. `order_fingerprint`는 이 두 문장의 식별값이다. 자료에서 교체된 문항이 있으면 보고서에 제외한 답의 ID를 표시한다.
 
 ```powershell
 $annotations = Get-ChildItem -LiteralPath data/english100/l_annotations -Filter 'L_결과_*.json' -File

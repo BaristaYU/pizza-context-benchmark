@@ -2,7 +2,7 @@
 
 Good Pizza, Great Pizza의 영어 손님 주문 100개로 LLM의 주문 이해, 추론, 계획, 제작을 평가합니다. 손님이 말한 내용을 주문서로 옮기는 능력과, 공통 메뉴와 주방 규칙을 적용해 주문을 완성하는 능력을 따로 볼 수 있습니다. 사람과 모델은 같은 좌표 기반 모의 주방 `mock-kitchen-4`를 사용합니다.
 
-독립 NLU·Reasoning·Planning·Tool Use·Computer Use와 두 E2E 모드를 실행할 수 있습니다. 현재 L은 팀원 검수 전의 초안이며, A는 주문과 위키 레시피를 바탕으로 작성해 제작 채점에 사용하고 있습니다. 공식 평가에 사용할 L과 A는 팀 검수 후 확정합니다. [구현과 검수 현황](docs/project_status.md)
+독립 NLU·Reasoning·Planning·Tool Use·Computer Use와 두 E2E 모드를 실행할 수 있습니다. 영어 100문항의 공식 데이터 `english100-v3`는 숙련자·입문자 컨센서스 L과 제작 조건 A를 검수해 반영했습니다. [구현과 검수 현황](docs/project_status.md) · [vLLM 실험 시작](docs/vllm_experiment.md)
 
 ## 빠른 시작
 
@@ -84,7 +84,7 @@ S₀에는 재고, 주방 설정, 피자와 오븐 상태 등 실행을 복원�
 
 L은 `l-form-v3` 형식의 공통 객관식 주문서입니다. `pizzas`의 항목 수로 판수를 표현하고, 각 피자의 `sides`에서 재료·레시피·제외 조건을 참과 거짓으로 기록합니다. 일반 피자는 면 하나, 반반 피자는 면 두 개를 사용합니다. 토마토·페스토·소스 빼기 중 체크한 항목이 없으면 작성 도구에는 **소스 무관(기본)**이 표시됩니다. 손님이 하와이안 피자를 페스토로 만들어 달라고 하면 하와이안과 페스토를 체크하고, 다음 Reasoning 단계가 메뉴와 소스 요청을 적용합니다. [전체 주문서 형식과 작성 규칙](docs/linguistics_form.md)
 
-이 문항의 L 초안에서 참인 면 선택지만 뽑으면 다음과 같습니다. 두 주문서 모두 피자 한 판입니다.
+이 문항의 공식 L에서 참인 면 선택지만 뽑으면 다음과 같습니다. 두 주문서 모두 피자 한 판입니다.
 
 | 주문서 | 읽은 문장 | 체크된 항목 |
 | --- | --- | --- |
@@ -178,7 +178,7 @@ NLU와 단계 연결형 E2E의 `--nlu-stage initial`은 최초 주문만 보여 
 
 ## 모델 실행과 결과
 
-GUI와 CLI는 Gemini·OpenAI·Anthropic과 로컬 vLLM 연결을 지원합니다. 외부 API를 사용하려면 `configs/api_keys.example.json`을 같은 폴더에 `api_keys.local.json`으로 복사해 사용할 키를 넣습니다. `api_keys.local.json`은 Git에서 제외됩니다. vLLM 실서빙 검증은 L/A 확정 후 진행합니다. [API 키 설정](configs/README.md) · [모델과 가격](configs/agent_models.json)
+GUI와 CLI는 Gemini·OpenAI·Anthropic과 로컬 vLLM 연결을 지원합니다. 외부 API를 사용하려면 `configs/api_keys.example.json`을 같은 폴더에 `api_keys.local.json`으로 복사해 사용할 키를 넣습니다. `api_keys.local.json`은 Git에서 제외됩니다. [API 키 설정](configs/README.md) · [모델과 가격](configs/agent_models.json) · [vLLM 실험 인수인계](docs/vllm_experiment.md)
 
 아래는 비용을 먼저 추정하고 한 문항을 실행하는 예시입니다. `--max-cost`는 문항별 추정 비용 한도이며, 요청을 보내기 전에 확인하므로 마지막 요청의 비용이 한도를 넘을 수 있습니다.
 
@@ -196,10 +196,10 @@ python -m pizzabench.game_cli --case en100_004 --ai-provider anthropic --max-cos
 ## L 작성과 검수
 
 ```powershell
-python scripts/build_l_annotator.py
+python scripts/build_l_annotator.py --output dist/L_annotator_v3
 ```
 
-`dist/L_annotator.zip`에는 공개 문항과 주문서 양식, 실행 파일이 들어갑니다. 압축을 풀어 `실행하기.bat`을 열고, 문항마다 최초 주문과 **네?** 뒤의 주문으로 L 두 장과 이해 난이도 두 값을 기록합니다. 저장한 `L_결과_<이름>.json`은 `scripts/compare_linguistics.py`로 초안과 대조합니다.
+`dist/L_annotator_v3.zip`에는 공개 문항과 주문서 양식, 실행 파일이 들어갑니다. 압축을 풀어 `실행하기.bat`을 열고, 문항마다 최초 주문과 **네?** 뒤의 주문으로 L 두 장과 이해 난이도 두 값을 기록합니다. 영어 100문항의 두 독립 작성본과 컨센서스는 역할명으로 공개했습니다. [익명 작성본과 합의 보고서](docs/annotation_consensus.md)
 
 팀 검수에서는 L의 선택지 차이를 확인하고, A는 주문·재확인·원본 레시피와 대조합니다. Q·A·검수 기록이 바뀌면 `python -m pizzabench.english100`으로 파생 데이터를 다시 만듭니다. [팀원 작성과 대조 절차](docs/linguistics_form.md#초안과-ground-truth)
 
@@ -222,6 +222,7 @@ python scripts/build_l_annotator.py
 | 문서 | 내용 |
 | --- | --- |
 | [작업 인수인계](HANDOFF.md) · [프로젝트 현황](docs/project_status.md) | 구현 범위와 공식 평가 준비 |
+| [실험 결과 분석 보고서 양식](docs/experiment_report_template.md) | 모델·실행 조건·결과·실패 원인을 공통 형식으로 기록 |
 | [데이터 구조](docs/schema_rules.md) · [L 주문서 형식](docs/linguistics_form.md) | 저장 필드, 모델 입력과 L 작성 규칙 |
 | [평가 규칙](docs/benchmark_rules.md) · [실행 채점](docs/execution_scoring.md) | Task별 평가 계약과 통과 기준 |
 | [모의 게임](docs/mock_game.md) · [피자 제작 조건](docs/pizza_domain_rules.md) · [CLI 도구](docs/tool_use_cli.md) | 제작 규칙, 도구와 JSONL 프로토콜 |
