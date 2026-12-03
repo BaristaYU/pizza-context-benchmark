@@ -51,7 +51,7 @@ Computer Use는 참조 호출과 화면 조작의 주방 기록을 제작 단계
 | 구체적인 참조 도구 계획과 실행 비교 | 구현 |
 | 호출 오류·시간·재확인 진단 | 구현 |
 | L 주문서 비교 | 구현(`nlu-l-v1`) |
-| 모델이 작성한 A의 형식과 제작 조건 비교 | 구현(`reasoning-a-v1`), [독립 Reasoning 평가](model_runs.md#독립-reasoning-평가) |
+| 모델이 작성한 A의 형식과 제작 조건 비교 | 구현(`reasoning-a-v2`), [독립 Reasoning 평가](model_runs.md#독립-reasoning-평가) |
 | 후보 T의 재생 가능 여부와 A 충족, 제출 판정 | 구현(`planning-replay-v2`) |
 | 제작 단계와 화면 제스처의 이행 판정 | 구현(`computer-use-plan-v1`) |
 

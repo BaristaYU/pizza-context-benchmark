@@ -17,7 +17,7 @@
 
 `order_text`는 최초 주문이고 `clarification_text`는 고객에게 다시 물었을 때 얻는 문장이다. `difficulty.ocs`는 A를 바탕으로 계산한 구조 난이도다. `difficulty.lcs.initial`과 `difficulty.lcs.clarified`는 검수자가 고른 이해 난이도이며 수집 전에는 null이다.
 
-두 L은 공통 객관식 주문서 `l-form-v3`를 사용한다. L 초안과 검수 상태는 같은 문항에 보관한다. [L 주문서 형식과 L/A 경계](linguistics_form.md)
+두 L은 공통 객관식 주문서 `l-form-v3`를 사용한다. 공식 L과 검수 상태는 같은 문항에 보관하고, 출처인 작성본과 컨센서스는 별도 결과 파일에 보관한다. [L 주문서 형식과 L/A 경계](linguistics_form.md) · [익명 작성본과 합의 근거](annotation_consensus.md)
 
 ## S와 E
 

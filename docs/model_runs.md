@@ -57,7 +57,7 @@ py -m pizzabench.game
 python -m pizzabench.game_cli --case en100_007 --ai-provider vllm --ai-model Qwen/Qwen3.8-27B --base-url http://GPU서버:8000/v1
 ```
 
-vLLM이 돌려주는 사고 내용(`reasoning_content`)은 다음 요청의 대화에 그대로 남긴다. 로컬 모델에는 토큰 단가가 없으므로 비용 한도 대신 요청 수와 도구 호출 수로 예산을 맞춘다. 실행 시간은 GPU 성능에 따라 달라지므로 통과 조건으로 쓰지 않고 따로 기록한다. 아직 실제 vLLM 서버로는 검증하지 않았다.
+vLLM이 돌려주는 사고 내용(`reasoning_content`)은 다음 요청의 대화에 그대로 남긴다. 로컬 모델에는 등록된 API 토큰 단가가 없으므로 요청·도구 호출·시간 한도를 기준으로 실행 범위를 맞춘다. 실행 시간은 GPU와 설정의 영향을 받으므로 함께 기록한다. 공식 데이터는 준비됐으며 선택한 서버와 모델의 연결은 한 문항부터 확인한다. [vLLM 실험 시작 안내](vllm_experiment.md)
 
 ## 한 문항 실행
 
@@ -206,7 +206,7 @@ python scripts/run_benchmark.py --task staged-e2e --provider anthropic --cases e
 
 ## 독립 Reasoning 평가
 
-문항마다 재확인까지 반영한 참조 L과 공통 메뉴를 한 번 보내 제작 조건 A를 받는다. 현재 영어 100문항의 L은 팀 검수 전 초안이다. 모델은 도구 없이 JSON으로 답하고, 채점에는 참조 A를 사용한다.
+문항마다 재확인까지 반영한 참조 L과 공통 메뉴를 한 번 보내 제작 조건 A를 받는다. 공식 데이터의 참조 L은 숙련자·입문자 컨센서스를 반영했다. 모델은 도구 없이 JSON으로 답하고, 채점에는 참조 A를 사용한다.
 
 ```powershell
 python scripts/run_benchmark.py --task reasoning --provider anthropic --max-cases 3 --estimate-cost
@@ -218,7 +218,7 @@ python scripts/run_benchmark.py --task reasoning --provider anthropic --max-case
 ### 응답 규약과 채점
 
 - JSON 객체 하나를 답한다. 응답 전체를 감싼 JSON 코드 블록도 읽는다. 한 주문은 `pizza_count`와 `pizzas`를 갖고, 대안이 있으면 `alternatives`에 완전한 주문을 모두 넣는다. 판수는 양의 정수이며 각 주문의 `pizzas` 길이와 같아야 한다. `sauce_placement`는 소스 ID별 영역을 적는 객체이고 `cheese_placement`는 영역 하나를 적는 문자열이다.
-- `reasoning-a-v1`은 형식을 검사한 다음 `l_to_a.same_answer`로 비교한다. 소스·토핑 목록, 피자, 대안 순서의 차이를 허용한다. `allow_half_swap`가 참이면 피자 전체의 좌우를 함께 바꾼 답도 인정한다. 한 조건을 생략하거나 더하면 조건 불일치로 기록한다.
+- `reasoning-a-v2`은 형식을 검사한 다음 `l_to_a.same_answer`로 비교한다. 소스·토핑 목록, 피자, 대안 순서의 차이를 허용한다. `allow_half_swap`가 참이면 피자 전체의 좌우를 함께 바꾼 답도 인정한다. 정규화 후 조건이 달라지면 조건 불일치로 기록한다.
 - 문항 JSON에는 `response_text`, `raw_reply`, JSON으로 읽은 `normalized_answer`, `score`를 저장한다. `score.status`는 `passed`, `format_error`, `condition_mismatch` 중 하나이며 오류 설명과 조건 차이를 함께 기록한다. API 오류는 실행 종료 이유에 기록한다.
 - `summary.json`은 전체 시도 기준 성공률, 응답 형식이 유효한 문항의 성공률, 형식 오류율을 기록한다. 전체 시도에는 형식 오류도 포함되고, 형식 오류율의 분모는 응답을 받은 문항 수다.
 

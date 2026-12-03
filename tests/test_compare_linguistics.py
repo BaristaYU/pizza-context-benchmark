@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 from pizzabench.data_io import read_jsonl, write_jsonl
+from pizzabench.english100 import draft_forms
 from pizzabench.linguistics_form import from_ticks, order_fingerprint
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,6 +109,9 @@ class CompareScriptTests(unittest.TestCase):
             shutil.copytree(ROOT / "data/english100", data)
             dataset = data / "benchmark_cases.jsonl"
             rows = read_jsonl(dataset)
+            rows[0]["review"].update(status="draft", linguistics_status="draft", answer_status="draft")
+            rows[1]["review"].update(status="draft", linguistics_status="draft", answer_status="draft")
+            rows[1]["linguistics"] = draft_forms(rows[1]["source"]["wiki_key"])
             candidate = {"initial": from_ticks(": olive"), "clarified": from_ticks(": fig")}
             rows[0]["linguistics"] = candidate
             write_jsonl(dataset, rows)
