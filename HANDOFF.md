@@ -11,7 +11,7 @@
 - NLU는 `--task nlu --nlu-stage initial` 및 `--nlu-stage clarified`로 두 조건을 실행한다. Planning은 `--task planning`, 고정 참조 계획 실행은 `--task tool-use`로 실행한다. [독립 평가 실행](docs/model_runs.md#nlu와-planning-평가)
 - 단계 연결형 E2E는 `--task staged-e2e`로 모델이 작성한 L, A, T를 차례로 연결한다. T는 로컬 주방에서 재생하고 참조 A로 최종 결과를 채점한다. `--nlu-stage`로 처음 주문만 볼지 재확인 문장까지 볼지 정한다. [단계 연결형 E2E](docs/model_runs.md#단계-연결형-e2e)
 - 정답 대체 실험은 같은 설정의 단계 연결형 E2E 결과를 `--baseline`에 주고 `--replace-stage l|a|t`로 한 단계를 고른다. 앞 단계의 결과를 재사용하고 짝을 이룬 문항의 통과 변화는 `substitution_comparison.json`에 기록한다. 세 문항의 Haiku 5.5 파일럿에서 기준 실행과 세 대체 조건의 집계를 검증했다. [정답 대체 실험](docs/model_runs.md#정답-대체-실험)
-- `--task computer-use`는 Windows의 제작 전용 Tk 창을 캡처한다. 모델은 참조 계획을 제작 단계로 정리한 지시와 화면을 보고 클릭·드래그·스크롤을 호출한다. [Computer Use 실행](docs/model_runs.md#computer-use-평가)
+- `--task computer-use`는 배치 동안 Windows 제작 전용 Tk 창을 계속 사용한다. 모델은 최초 주문과 재확인 발화가 함께 표시된 화면과 참조 제작 단계를 받아 클릭·드래그·스크롤을 호출한다. [Computer Use 실행](docs/model_runs.md#computer-use-평가)
 - `scripts/analyze_failures.py`에 실행 폴더 또는 문항 JSON을 주면 문항 ID별 판정과 근거를 HTML과 JSON으로 연결한다. [실패 분석 실행](docs/model_runs.md#문항별-실패-분석)
 - Claude Haiku 5.5로 개발 데이터에서 NLU, Reasoning과 Planning의 실제 응답 저장 및 채점을 확인했다. NLU 프롬프트에 최상위 `pizzas`와 판별 `sides` 배열의 구조를 명시한 뒤 재확인 조건에서 세 문항을 통과했다. 공식 L의 `en100_014`는 첫 주문의 해산물 범주와 재확인에서 나열한 재료를 함께 기록한다. [컨센서스 판정 근거](docs/annotation_consensus.md)
 - Haiku 5.5로 Tool Use, E2E, Computer Use의 조작과 전달까지 확인했다. Tool Use의 후속 관측은 S만 보내고, Claude의 화면 요청은 이전에 전송한 이미지와 사고 블록을 보존한다. `en100_001`의 수정 전 Tool Use는 후속 관측에 주문 문장이 들어가 평가 조건을 위반했다. 수정 후 재시험에서 해당 문항의 계획 이행과 전달을 확인했다.
@@ -23,7 +23,7 @@
 3. vLLM은 서버가 등록한 모델 ID와 `/v1` 주소로 한 문항을 확인한다. 도구 호출이나 화면 입력이 필요한 평가도 본 실행 전 해당 모델 조합에서 확인한다. 프론티어 API 실험은 선택한 문항의 비용을 먼저 추정한다. [vLLM 연결과 예비 실행](docs/vllm_experiment.md) · [API 실행](docs/model_runs.md)
 4. `--official`로 입력 데이터의 승인 상태와 파생 파일을 확인하고 회차별로 실행한다. 전체 영어 100문항은 `--max-cases 100`으로 선택한다. `run_manifest.json`과 `summary.json`에서 데이터 버전·승인 범위, 선택·시도·완료 문항 수와 회차·seed를 확인하고, 같은 통제 지문의 실행끼리 비교한다. [공식 평가 시작 순서](docs/model_runs.md#공식-평가-시작-순서) · [실험 회차와 seed](docs/model_runs.md#실험-회차와-seed)
 
-단계별 입력과 채점은 [평가 규칙](docs/benchmark_rules.md)과 [실행 채점](docs/execution_scoring.md)을 참고한다. GUI, 배치, 분석 결과는 `configs/results_dir.local.txt`에 지정한 경로에 저장한다. 설정이 없으면 저장소 옆 `../pizza-benchmark-results/`를 사용한다. [결과 디렉터리](docs/model_runs.md#실행-결과-디렉터리)
+단계별 입력과 채점은 [평가 규칙](docs/benchmark_rules.md)과 [실행 채점](docs/execution_scoring.md)을 참고한다. GUI, 배치, 분석 결과는 `configs/results_dir.local.txt`에 지정한 경로에 저장한다. Git에서 제외되는 저장소의 `results/`를 쓰도록 이 파일에 `results`를 적고, 보고서는 `results/reports/`에 둔다. 설정 파일이 없으면 저장소 옆 `../pizza-benchmark-results/`를 사용한다. [결과 디렉터리](docs/model_runs.md#실행-결과-디렉터리)
 
 ## L 검수 도구 배포
 

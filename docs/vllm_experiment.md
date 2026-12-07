@@ -11,7 +11,7 @@ git rev-parse HEAD
 python -m unittest discover -s tests
 ```
 
-전체 공개 비교는 동일한 100문항으로 진행한다. 최초 주문의 `en100_043`은 판수는 알 수 있고 토핑은 재확인에서 확정되는 문항이다. 최초 NLU 결과를 해석할 때 이 문항을 명시하며, 별도 분석을 한다면 모든 모델에서 같은 문항을 빼고 분모를 적는다. [문항 판정과 표현 범위](annotation_consensus.md#대표-판정)
+전체 공개 비교는 동일한 100문항으로 진행한다. 최초 주문의 `en100_043`은 판수는 알 수 있고 토핑은 재확인에서 확정되는 문항이다. 최초 NLU 결과를 해석할 때 이 문항을 명시하며, 별도 분석을 한다면 모든 모델에서 같은 문항을 빼고 분모를 적는다. [문항 판정과 표현 범위](annotation_consensus.md#2-4-1-43번에서-한-판만-확정할-수-있었던-이유)
 
 ## 서버와 러너 연결
 
@@ -30,7 +30,7 @@ python scripts/run_benchmark.py --official --task nlu --nlu-stage initial --prov
 
 ## 평가 실행
 
-팀이 정한 평가를 먼저 한 문항으로 확인하고 본 실행으로 확대한다. 주문 이해와 단계 연결형 E2E의 재확인 제공 조건은 `--nlu-stage initial` 또는 `--nlu-stage clarified`로 선택한다. `clarified`에서는 첫 주문과 재확인 문장을 모두 제공한다. 직접 E2E에서는 모델이 재확인을 요청할 때 추가 발화가 공개된다. [평가 종류와 통과 기준](experiment_report_template.md#33-평가-종류와-통과-기준)
+팀이 정한 평가를 먼저 한 문항으로 확인하고 본 실행으로 확대한다. 주문 이해와 단계 연결형 E2E의 재확인 제공 조건은 `--nlu-stage initial` 또는 `--nlu-stage clarified`로 선택한다. `clarified`에서는 첫 주문과 재확인 문장을 모두 제공한다. 직접 E2E에서는 모델이 재확인을 요청할 때 추가 발화가 공개된다. [평가 종류와 통과 기준](experiment_report_template.md#3-3-평가-종류와-통과-기준)
 
 ```text
 python scripts/run_benchmark.py --official --task reasoning --provider vllm --model MODEL_ID --base-url http://127.0.0.1:8000/v1 --cases en100_007

@@ -74,8 +74,8 @@ kitchen.call("place_toppings", {
 [올리브 피자 예시 계획](../examples/mock_game_olive.json)은 소스·치즈, 가이드 격자의 올리브 16개, 오븐 1회, 6조각, 포장까지 포함합니다.
 
 ```powershell
-New-Item -ItemType Directory -Force ../pizza-benchmark-results | Out-Null
-python -m pizzabench.game --headless --plan examples/mock_game_olive.json --output ../pizza-benchmark-results/game_result.json
+New-Item -ItemType Directory -Force results | Out-Null
+python -m pizzabench.game --headless --plan examples/mock_game_olive.json --output results/game_result.json
 ```
 
 도구와 인수, 조작 단위가 이전 `place(count, region)` 재생기와 다르므로 이 버전의 좌표 기반 계획을 사용합니다.

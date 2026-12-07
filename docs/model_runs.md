@@ -63,8 +63,8 @@ vLLM이 돌려주는 사고 내용(`reasoning_content`)은 다음 요청의 대�
 
 ```powershell
 python -m pizzabench.game_cli --case en100_007 --ai-provider anthropic --estimate-cost
-New-Item -ItemType Directory -Force ../pizza-benchmark-results | Out-Null
-python -m pizzabench.game_cli --case en100_007 --ai-provider anthropic --max-cost 0.10 --output ../pizza-benchmark-results/single_run.json
+New-Item -ItemType Directory -Force results | Out-Null
+python -m pizzabench.game_cli --case en100_007 --ai-provider anthropic --max-cost 0.10 --output results/single_run.json
 ```
 
 `--estimate-cost`는 생성 요청 없이 낙관·보수 비용을 계산한다. 낙관 추정은 모델이 참조 계획과 같은 호출을 한 턴에 하나씩 한다고 가정하고, 보수 추정은 `--max-requests`까지 모두 쓰며 턴마다 가장 큰 응답과 추론 400토큰이 붙는다고 가정한다. Gemini와 Anthropic의 무료 토큰 계산 API에는 해당 평가에서 허용하는 초기 입력과 도구 명세만 보낸다. API를 사용할 수 없으면 로컬에서 글자 수로 추정한다. 참조 계획을 재생해 얻은 대화는 항상 로컬에서 길이를 재고 고정 비율로 환산한다.
@@ -105,11 +105,13 @@ CLI 프로토콜 4(`pizza-tools-jsonl-4`)는 주방 버전 4(`mock-kitchen-4`)�
 
 ## 실행 결과 디렉터리
 
-GUI, CLI 배치와 분석 명령은 `configs/results_dir.local.txt`에 지정한 결과 디렉터리를 사용한다. 이 파일은 Git에서 제외되며 경로를 한 줄로 적는다. 설정이 없으면 저장소 옆 `../pizza-benchmark-results/`를 사용한다.
+GUI, CLI 배치와 분석 명령은 `configs/results_dir.local.txt`에 지정한 결과 디렉터리를 사용한다. 이 파일은 Git에서 제외되며 경로를 한 줄로 적는다. 상대 경로는 저장소 루트 기준이다. 결과는 Git에서 제외되는 저장소의 `results/`에 두므로 아래처럼 적는다. 설정 파일이 없으면 저장소 옆 `results/`를 사용한다.
 
 ```text
-C:\openai\pizza-benchmark-results
+results
 ```
+
+실험 보고서와 분석 산출물은 `results/reports/<이름>/`에 둔다.
 
 | 경로 | 저장하는 기록 |
 | --- | --- |
@@ -128,7 +130,7 @@ C:\openai\pizza-benchmark-results
 ```powershell
 python scripts/run_benchmark.py --provider anthropic --estimate-cost
 python scripts/run_benchmark.py --provider anthropic --max-cost 0.30 --max-total-cost 2.00
-python scripts/run_benchmark.py --provider anthropic --max-cost 0.30 --max-total-cost 2.00 --resume ../pizza-benchmark-results/run_20261127_...
+python scripts/run_benchmark.py --provider anthropic --max-cost 0.30 --max-total-cost 2.00 --resume results/run_20261127_...
 ```
 
 선택 옵션을 생략하면 영어 100문항 중 앞 10개를 실행한다. `--max-cases 100`으로 전체 문항을 실행할 수 있다. `--cases`로 문항 ID를 직접 지정하면 입력한 순서대로 모두 선택한다. 여기에 `--max-cases`도 지정하면 그 상한까지 선택한다. `--include-practice`로 한국어 연습 주문 4개를 포함할 수 있다. 다른 Q-SLATE 파일은 `--data`로 지정한다. 주방을 사용하는 Task는 모델 요청 전에 초기 상태를 확인한다. 명시한 S는 `mock-kitchen-4`와 호환돼야 한다. [구형 환경과 데이터](../legacy/README.md)
@@ -194,8 +196,8 @@ NLU는 주문 Q로 L을 만들고, Reasoning은 생성 L과 메뉴로 A를 만�
 ## 정답 대체 실험
 
 ```powershell
-python scripts/run_benchmark.py --task staged-e2e --provider anthropic --cases en100_001 --output-dir ../pizza-benchmark-results/baseline
-python scripts/run_benchmark.py --task staged-e2e --provider anthropic --cases en100_001 --baseline ../pizza-benchmark-results/baseline --replace-stage a --output-dir ../pizza-benchmark-results/replace-a
+python scripts/run_benchmark.py --task staged-e2e --provider anthropic --cases en100_001 --output-dir results/baseline
+python scripts/run_benchmark.py --task staged-e2e --provider anthropic --cases en100_001 --baseline results/baseline --replace-stage a --output-dir results/replace-a
 ```
 
 기준 실행과 같은 코드, 문항과 순서, `--nlu-stage`, 모델 설정, 문항별 요청·도구·시간·비용 한도를 사용한다. `--replace-stage`는 L, A, T 중 하나를 고른다. L 대체는 같은 NLU 입력 조건의 참조 L을 Reasoning에 주고 A와 T를 생성한다. A 대체는 기준 L을 보존하고 참조 A로 T를 생성한다. T 대체는 기준 L과 A를 보존한 채 참조 T를 로컬 주방에서 재생한다. T 대체는 모델 호출 0회이며 기준 실행의 서비스 설정을 가져온다. `--estimate-cost`는 대체 이후의 생성 요청만 추정한다.
@@ -251,7 +253,7 @@ python scripts/run_benchmark.py --task tool-use --max-cases 3
 
 ## Computer Use 평가
 
-Windows에서 Tkinter와 Pillow 11.2.1 이상이 필요하다. 제작 전용 Tk 창의 1120×790 클라이언트 영역을 창 핸들로 캡처한다. 이미지에 대응하는 클릭, 조리대 드래그, 목록 스크롤, 관측만 실행한다. 평가용 SLATE 패널은 일반 게임 창에서 열 수 있다. [Pillow 단일 창 캡처](https://pillow.readthedocs.io/en/stable/reference/ImageGrab.html)
+Windows에서 Tkinter와 Pillow 11.2.1 이상이 필요하다. 배치 동안 같은 제작 전용 Tk 창을 사용하고, 문항이 바뀌면 그 자리에서 주방을 초기화한다. 창 핸들로 1120×790 클라이언트 영역을 캡처한다. 이미지에 대응하는 클릭, 조리대 드래그, 목록 스크롤, 관측만 실행한다. 평가용 SLATE 패널은 일반 게임 창에서 열 수 있다. [Pillow 단일 창 캡처](https://pillow.readthedocs.io/en/stable/reference/ImageGrab.html)
 
 ```powershell
 python -m pip install "Pillow>=11.2.1"
@@ -261,6 +263,12 @@ python scripts/run_benchmark.py --task computer-use --provider openai --max-case
 
 각 요청에는 최신 PNG와 대화의 텍스트 및 호출 기록을 보낸다. Claude는 사고 블록에 서명된 이전 대화에 맞춰 이미 보낸 PNG도 함께 유지한다. 시작 메시지에는 참조 T를 제작 단계로 정리해 제공한다. 창의 전달 버튼을 누르면 결과와 제작 단계 이행을 채점한다. 기록에는 화면 해시와 크기, 호출 좌표, 주방 실행, `evaluation.outcome`과 `evaluation.plan`을 남긴다. 창을 닫으면 배치를 중지한다. [Claude 대화 기록 규칙](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions)
 
+창 위쪽의 `손님의 주문` 영역에 최초 주문과 재확인 발화를 문항 시작부터 함께 표시한다. 모델은 관찰자가 보는 주방 화면과 같은 PNG를 받는다. 제작과 제출은 참조 T로 정리한 제작 단계를 따른다.
+
+주문 문장이 화면에 들어가지 않는 긴 커스텀 문항은 글자를 작게 표시한다. 그래도 긴 문장은 말줄임표로 줄이고 문항 결과의 `screen_words.shortened`에 기록한다.
+
+이 화면 입력은 실행 매니페스트에 `pizza-screen-v2`로 기록한다. 주문 영역에 제작 안내만 보이던 `pizza-screen-v1` 실행은 그 실행의 소스 해시와 같은 커밋 `4f02428`의 코드와 같은 설정으로만 재개할 수 있다. 개발 중 모델 화면에서 주문 문장을 가렸던 코드는 커밋되지 않았고 그 코드로 실행한 기록도 없다. `pizza-screen-v2`는 통제 지문이 달라 이전 실행을 이어 가지 않고 새 결과 폴더에서 시작한다.
+
 이미지 입력과 함수 호출을 함께 지원하는 모델을 선택한다. 로컬 vLLM에는 `--provider vllm --model MODEL_ID --base-url SERVER/v1`을 지정하고, 서버에서도 해당 멀티모달 모델의 함수 호출을 활성화한다. Gemini 함수 결과 이미지에는 Gemini 3 이상이 필요하다. [vLLM 이미지 입력](https://docs.vllm.ai/en/stable/features/multimodal_inputs/) · [Gemini 멀티모달 함수 응답](https://ai.google.dev/gemini-api/docs/function-calling#multimodal)
 
 비용 추정은 로컬에서 요청 한도와 이미지 1장당 가정한 토큰 수를 적용한다. Claude는 함께 전송한 이전 이미지까지 계산한다. 결과에는 추정 가정을 기록한다. 모의 응답으로 공급자별 요청 형식을 검증했고, Claude Haiku 5.5의 실제 응답으로 연속 화면 관측과 Tk 주방 조작 및 전달을 확인했다.
@@ -268,7 +276,7 @@ python scripts/run_benchmark.py --task computer-use --provider openai --max-case
 ## 문항별 실패 분석
 
 ```powershell
-python scripts/analyze_failures.py ../pizza-benchmark-results/nlu_initial_실행폴더 ../pizza-benchmark-results/planning_실행폴더 ../pizza-benchmark-results/run_실행폴더
+python scripts/analyze_failures.py results/nlu_initial_실행폴더 results/planning_실행폴더 results/run_실행폴더
 ```
 
 입력마다 배치 폴더, `summary.json`, 단일 문항 결과 JSON을 사용할 수 있다. 결과는 문항 ID로 연결하고 각 실행의 통과 여부와 형식 오류, 조건 차이, 계획 재생 오류, 도구 오류를 펼쳐볼 수 있다. 모델 API가 돌려준 응답 종료 사유를 함께 표시하므로 출력 한도에 걸린 응답을 확인할 수 있다. 완료한 문항의 중간 도구 오류도 남긴다. 사용한 입력 경로와 통제 지문은 `failure_analysis.json`에 기록한다. HTML의 원본 링크는 문항별 기록을 연다.
@@ -291,7 +299,7 @@ python scripts/analyze_failures.py ../pizza-benchmark-results/nlu_initial_실행
 직접 E2E와 Tool Use는 실행에 적용되는 초기 `ready` 이벤트도 해시로 기록한다. 기본 초기 상태를 쓰는 문항에서는 실제 오븐 설정이 달라지면 통제 지문도 달라진다. 개선 이전 실행은 저장된 보고서에서 열람할 수 있다. 새 통제 지문으로 실험하려면 새 결과 폴더를 사용한다.
 
 ```powershell
-python scripts/compare_runs.py ../pizza-benchmark-results/run_a ../pizza-benchmark-results/run_b
+python scripts/compare_runs.py results/run_a results/run_b
 ```
 
 비교는 저장된 결과만 읽고 API를 호출하지 않는다. 비교 보고서에는 실행별 누적 추정 비용을 표시한다. 시도 기준 성공률의 분모는 실행을 시도한 문항 수다. 미실행 문항과 대체 조건 미충족 문항은 각각 건수를 표시한다.
