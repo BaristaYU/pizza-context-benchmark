@@ -12,15 +12,16 @@ import sys
 from . import ai_runner, planning
 from .environment import ToolError
 from .execution_eval import assess_execution, plan_adherence
-from .game import GameWindow, run_plan
+from .game import FONT, GREEN, INK, MUTED, PAPER, GameWindow, run_plan
 from .game_cli import read_json
 from .kitchen import COATING_GRID, REGION_CELLS, cut_lines, painted_cells, region_of
 from .providers import CancelledRequest
 
 
-PROTOCOL_VERSION = "pizza-screen-v1"
+PROTOCOL_VERSION = "pizza-screen-v2"
 SCORING_VERSION = "computer-use-plan-v1"
 VIEWPORT = (1120, 790)
+WORD_LAYOUTS = ((12, 10, True), (11, 9, True), (10, 9, False), (9, 9, False))
 INSTRUCTIONS = (
     "Follow the provided production plan using only the attached kitchen screen and the screen tools. "
     "Coordinates are integer pixels in that image with the origin at the top-left. "
@@ -106,35 +107,85 @@ def window_grabber():
     return ImageGrab.grab
 
 
-class ScreenEnvironment:
-    """Expose a single kitchen window whose callbacks run on the Tk thread."""
+class ScreenDisplay:
+    """One kitchen window kept open across Computer Use cases."""
 
-    def __init__(self, case, *, stop=None, grab=None):
+    def __init__(self):
+        self.root = self.window = self.stop = None
+        self.closed = False
+
+    def show(self, order, *, stop=None):
+        """Rebuild the kitchen for one case inside the same window."""
         import tkinter as tk
 
-        self.grab = window_grabber() if grab is None else grab
-        self.plan = production_steps(case["tool_calling"])
-        self.interactions = []
+        if self.closed:
+            raise CancelledRequest()
+        if self.root is None:
+            try:
+                self.root = tk.Tk()
+            except tk.TclError as exc:
+                raise ai_runner.ObservationError("Could not open the Tk kitchen window.") from exc
+        else:
+            self.root.update()
+            if self.closed:
+                raise CancelledRequest()
+            self.window.closed = True
+            for child in self.root.winfo_children():
+                child.destroy()
         self.stop = stop
-        order = {"id": case["id"], "label": case["id"], "state": case["state"], "answer": case["answer"],
-                 "question": {"order_text": "Follow the supplied production plan."}}
-        try:
-            root = self.root = tk.Tk()
-        except tk.TclError as exc:
-            raise ai_runner.ObservationError("Could not open the Tk kitchen window.") from exc
-        try:
-            self.window = GameWindow(root, [order], order["id"], play_only=True)
-            root.geometry(f"{VIEWPORT[0]}x{VIEWPORT[1]}")
-            root.resizable(False, False)
-            root.protocol("WM_DELETE_WINDOW", self.cancel)
-            root.update_idletasks()
-        except BaseException:
-            root.destroy()
-            raise
+        self.window = GameWindow(self.root, [order], order["id"], play_only=True)
+        self.root.geometry(f"{VIEWPORT[0]}x{VIEWPORT[1]}")
+        self.root.resizable(False, False)
+        self.root.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.root.update_idletasks()
+        return self.window
 
-    @property
-    def session(self):
-        return self.window.session
+    def show_question(self, question):
+        """Draw the customer's words in the order area, for the person and the model alike.
+
+        Long words get smaller type. Words that still do not fit are shortened with an ellipsis,
+        so their length alone never stops a run. Returns the layout used.
+        """
+        texts = [question.get(key) or "" for key in ("order_text", "clarification_text")]
+        if not any(texts):
+            return None
+        speech = self.window.order_label.master
+        area = speech.master
+        left, width = speech.winfo_x(), area.winfo_width() - speech.winfo_x()
+        for layout in WORD_LAYOUTS:
+            words = self._fitted_words(area, width, texts, layout)
+            if words:
+                break
+        shortened = False
+        if not words:
+            texts = [" ".join(text.split()) for text in texts]
+            words = self._fitted_words(area, width, texts, layout)
+        while not words:
+            longest = max((0, 1), key=lambda index: len(texts[index]))
+            kept = texts[longest].rstrip("…")
+            if not kept:
+                raise ai_runner.ObservationError("The order area cannot show the customer's words.")
+            texts[longest] = kept[:int(len(kept) * 0.9)].rstrip() + "…"
+            shortened = True
+            words = self._fitted_words(area, width, texts, layout)
+        words.place(x=left, y=0, width=width, height=area.winfo_height(), bordermode="outside")
+        return {"font_sizes": list(layout[:2]), "shortened": shortened}
+
+    def _fitted_words(self, area, width, texts, layout):
+        order_size, clarification_size, heading = layout
+        rows = [("손님의 주문", MUTED, 9, "bold")] if heading else []
+        rows += [(texts[0], INK, order_size, "normal"), (texts[1], GREEN, clarification_size, "normal")]
+        words = self.window.tk.Frame(area, bg=PAPER)
+        for text, color, size, weight in rows:
+            if text:
+                self.window.tk.Label(words, text=text, bg=PAPER, fg=color, font=(FONT, size, weight), bd=0, pady=0,
+                                     wraplength=width - 12, justify="left",
+                                     anchor="w").pack(fill="x", pady=(8 if weight == "bold" else 1, 0))
+        self.root.update_idletasks()
+        if words.winfo_reqwidth() <= width and words.winfo_reqheight() <= area.winfo_height():
+            return words
+        words.destroy()
+        return None
 
     def cancel(self):
         if self.stop is not None:
@@ -142,8 +193,45 @@ class ScreenEnvironment:
         self.close()
 
     def close(self):
-        if not self.window.closed:
+        if self.closed:
+            return
+        self.closed = True
+        if self.window is not None and not self.window.closed:
             self.window.close()
+        elif self.root is not None:
+            self.root.destroy()
+
+
+class ScreenEnvironment:
+    """Expose a single kitchen window whose callbacks run on the Tk thread."""
+
+    def __init__(self, case, *, stop=None, grab=None, display=None):
+        self.grab = window_grabber() if grab is None else grab
+        self.plan = production_steps(case["tool_calling"])
+        self.interactions = []
+        self.stop = stop
+        self.question = {key: (case.get("question") or {}).get(key) for key in ("order_text", "clarification_text")}
+        self.question_shown = False
+        self.words_layout = None
+        order = {"id": case["id"], "label": case["id"], "state": case["state"], "answer": case["answer"],
+                 "question": {"order_text": "Follow the supplied production plan."}}
+        self.owns_display = display is None
+        self.display = ScreenDisplay() if display is None else display
+        try:
+            self.window = self.display.show(order, stop=stop)
+        except BaseException:
+            if self.owns_display:
+                self.display.close()
+            raise
+        self.root = self.display.root
+
+    @property
+    def session(self):
+        return self.window.session
+
+    def close(self):
+        if self.owns_display:
+            self.display.close()
 
     def ready(self):
         return {"event": "ready", "task": "computer_use", "protocol": PROTOCOL_VERSION,
@@ -159,6 +247,10 @@ class ScreenEnvironment:
 
     def capture(self):
         self._update()
+        if not self.question_shown:
+            self.words_layout = self.display.show_question(self.question)
+            self.question_shown = True
+            self._update()
         try:
             frame = self.grab(window=self.root.winfo_id())
             if frame.size != VIEWPORT:
@@ -168,6 +260,8 @@ class ScreenEnvironment:
                 data = buffer.getvalue()
         except OSError as exc:
             raise ai_runner.ObservationError("Could not capture the Tk kitchen window.") from exc
+        if self.stop is not None and self.stop.is_set():
+            raise CancelledRequest()
         return b64encode(data).decode("ascii"), {"width": frame.width, "height": frame.height,
                                                "sha256": sha256(data).hexdigest()}
 
@@ -271,10 +365,14 @@ class ScreenEnvironment:
                 "request_errors": sum(not event["response"]["ok"] for event in self.interactions)}
 
 
-def run_case(case, session, *, stop=None, **options):
-    screen = ScreenEnvironment(case, stop=stop)
+def run_case(case, session, *, stop=None, display=None, **options):
+    screen = ScreenEnvironment(case, stop=stop, display=display)
     try:
-        return ai_runner.run_agent(case, session, stop=stop, environment=screen, observe_image=screen.capture, **options)
+        report = ai_runner.run_agent(case, session, stop=stop, environment=screen, observe_image=screen.capture,
+                                     **options)
+        if screen.words_layout:
+            report["screen_words"] = screen.words_layout
+        return report
     finally:
         screen.close()
 

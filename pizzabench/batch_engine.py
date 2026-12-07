@@ -214,105 +214,114 @@ def run_batch(cases, provider, model, key, folder, *, resume=False, request_inte
     summary = persist()
     journal("running")
     emit({"kind": "batch_ready", "folder": str(folder), "summary": summary})
-    for index, case in enumerate(cases):
-        if stop.is_set():
-            batch_stop = "cancelled"
-            break
-        previous = reports[index]
-        if not retried_on_resume(previous, data_record["official"]):
-            emit({"kind": "batch_progress", "index": index + 1, "total": len(cases), "case_id": case["id"],
-                  "preserved": True, "report": previous, "summary": summary})
-            continue
-        case_limit = max_cost_usd
-        if uses_model and max_total_cost_usd is not None:
-            remaining = max_total_cost_usd - spent
-            if remaining <= 0:
-                batch_stop = "cost_limit"
+    display = None
+    try:
+        for index, case in enumerate(cases):
+            if stop.is_set():
+                batch_stop = "cancelled"
                 break
-            case_limit = remaining if case_limit is None else min(case_limit, remaining)
-        journal("running", case["id"])
-        write_json(folder / "active_case_snapshot.json",
-                   {"case_id": case["id"], "status": "starting", "request_usage": "not yet observed"})
+            previous = reports[index]
+            if not retried_on_resume(previous, data_record["official"]):
+                emit({"kind": "batch_progress", "index": index + 1, "total": len(cases), "case_id": case["id"],
+                      "preserved": True, "report": previous, "summary": summary})
+                continue
+            case_limit = max_cost_usd
+            if uses_model and max_total_cost_usd is not None:
+                remaining = max_total_cost_usd - spent
+                if remaining <= 0:
+                    batch_stop = "cost_limit"
+                    break
+                case_limit = remaining if case_limit is None else min(case_limit, remaining)
+            journal("running", case["id"])
+            write_json(folder / "active_case_snapshot.json",
+                       {"case_id": case["id"], "status": "starting", "request_usage": "not yet observed"})
 
-        def checkpoint(event, case_id=case["id"]):
-            snapshot = sanitized({"case_id": case_id, "status": "in_progress",
-                                  "updated_at": datetime.now().astimezone().isoformat(),
-                                  "requests": event.get("requests"), "records": event.get("records", []),
-                                  **({"stages": event["stages"]} if "stages" in event else {})})
+            def checkpoint(event, case_id=case["id"]):
+                snapshot = sanitized({"case_id": case_id, "status": "in_progress",
+                                      "updated_at": datetime.now().astimezone().isoformat(),
+                                      "requests": event.get("requests"), "records": event.get("records", []),
+                                      **({"stages": event["stages"]} if "stages" in event else {})})
+                try:
+                    write_json(folder / "active_case_snapshot.json", snapshot)
+                except OSError:
+                    operational_warnings.append("진행 기록을 저장하지 못해 후속 실행을 중지했습니다.")
+                    stop.set()
+                emit({"kind": "batch_case_progress", "case_id": case_id, "requests": event.get("requests")})
+
+            emit({"kind": "batch_case_start", "case_id": case["id"], "index": index + 1, "total": len(cases)})
+            session = None
             try:
-                write_json(folder / "active_case_snapshot.json", snapshot)
-            except OSError:
-                operational_warnings.append("진행 기록을 저장하지 못해 후속 실행을 중지했습니다.")
+                if staged:
+                    pair = substitution["pairs"][case["id"]] if substitution else None
+                    report = staged_e2e.run_case(case, provider, model, open_session, nlu_stage=nlu_stage,
+                                                 stop=stop, config=config, request_delay=pacer.delay,
+                                                 max_requests=max_requests, max_tools=max_tools, max_seconds=max_seconds,
+                                                 max_cost_usd=case_limit, on_event=checkpoint, substitution=pair)
+                elif stage:
+                    session = open_session()
+                    report = stage.run_case(case, session, stop=stop, max_cost_usd=case_limit,
+                                            config=config, **stage_options)
+                else:
+                    session = open_session()
+                    options = dict(environment_options)
+                    if task == "tool-use":
+                        options["reference_plan"] = case["tool_calling"]
+                    if task == "computer-use":
+                        if display is None:
+                            display = computer_use.ScreenDisplay()
+                        options["display"] = display
+                    runner = computer_use.run_case if task == "computer-use" else agent_runner
+                    report = runner(case, session, stop=stop, rules=rules,
+                                    max_requests=max_requests, max_tools=max_tools, max_seconds=max_seconds,
+                                    max_consecutive_errors=max_consecutive_errors, max_cost_usd=case_limit,
+                                    on_event=checkpoint, config=config, **options)
+            except KeyboardInterrupt:
                 stop.set()
-            emit({"kind": "batch_case_progress", "case_id": case_id, "requests": event.get("requests")})
-
-        emit({"kind": "batch_case_start", "case_id": case["id"], "index": index + 1, "total": len(cases)})
-        session = None
-        try:
-            if staged:
-                pair = substitution["pairs"][case["id"]] if substitution else None
-                report = staged_e2e.run_case(case, provider, model, open_session, nlu_stage=nlu_stage,
-                                             stop=stop, config=config, request_delay=pacer.delay,
-                                             max_requests=max_requests, max_tools=max_tools, max_seconds=max_seconds,
-                                             max_cost_usd=case_limit, on_event=checkpoint, substitution=pair)
-            elif stage:
-                session = open_session()
-                report = stage.run_case(case, session, stop=stop, max_cost_usd=case_limit,
-                                        config=config, **stage_options)
-            else:
-                session = open_session()
-                options = dict(environment_options)
-                if task == "tool-use":
-                    options["reference_plan"] = case["tool_calling"]
-                runner = computer_use.run_case if task == "computer-use" else agent_runner
-                report = runner(case, session, stop=stop, rules=rules,
-                                max_requests=max_requests, max_tools=max_tools, max_seconds=max_seconds,
-                                max_consecutive_errors=max_consecutive_errors, max_cost_usd=case_limit,
-                                on_event=checkpoint, config=config, **options)
-        except KeyboardInterrupt:
-            stop.set()
-            batch_stop = "cancelled"
-            break
-        except ai_runner.ObservationError as exc:
-            report = {"case_id": case["id"], "model": model, "termination": "environment_error",
-                      "requests": 0, "error": str(exc)}
-        except Exception as exc:
-            code = getattr(exc, "code", None)
-            report = {"case_id": case["id"], "model": model,
-                      "termination": "cancelled" if stop.is_set() else "api_error", "requests": 0,
-                      "error": None if stop.is_set() else ai_runner.safe_error(exc),
-                      "error_code": code if isinstance(code, int) and not stop.is_set() else None}
-        finally:
-            if session:
-                session.close()
-        report["provider"] = provider
-        if report["termination"] == "cost_limit":
-            reached = (max_cost_usd is not None
-                       and ((report.get("cost") or {}).get("total_usd") or 0) >= max_cost_usd)
-            report["cost_limit_scope"] = "batch" if case_limit != max_cost_usd and not reached else "case"
-        if task != "e2e":
-            report.setdefault("task", TASK_NAMES[task])
-            for field in ("input_stage", "scoring_version", "reference_stage"):
-                if field in controls:
-                    report.setdefault(field, controls[field])
-        spent += (report.get("cost") or {}).get("total_usd") or 0
-        write_json(folder / "active_case_snapshot.json",
-                   sanitized({"case_id": case["id"], "status": "result_received", "report": report}))
-        reports[index] = store_attempt(folder, sanitized(report), previous)
-        journal("running")
-        if report.get("error_code") == 429:
-            batch_stop = "quota"
-        elif report["termination"] == "environment_error":
-            batch_stop = "environment_error"
-        elif stop.is_set():
-            batch_stop = "cancelled"
-        elif uses_model and max_total_cost_usd is not None and spent >= max_total_cost_usd:
-            batch_stop = "cost_limit"
-        summary = persist()
-        emit({"kind": "batch_progress", "index": index + 1, "total": len(cases), "case_id": case["id"],
-              "preserved": False, "report": reports[index], "summary": summary})
-        if batch_stop:
-            break
+                batch_stop = "cancelled"
+                break
+            except ai_runner.ObservationError as exc:
+                report = {"case_id": case["id"], "model": model, "termination": "environment_error",
+                          "requests": 0, "error": str(exc)}
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                report = {"case_id": case["id"], "model": model,
+                          "termination": "cancelled" if stop.is_set() else "api_error", "requests": 0,
+                          "error": None if stop.is_set() else ai_runner.safe_error(exc),
+                          "error_code": code if isinstance(code, int) and not stop.is_set() else None}
+            finally:
+                if session:
+                    session.close()
+            report["provider"] = provider
+            if report["termination"] == "cost_limit":
+                reached = (max_cost_usd is not None
+                           and ((report.get("cost") or {}).get("total_usd") or 0) >= max_cost_usd)
+                report["cost_limit_scope"] = "batch" if case_limit != max_cost_usd and not reached else "case"
+            if task != "e2e":
+                report.setdefault("task", TASK_NAMES[task])
+                for field in ("input_stage", "scoring_version", "reference_stage"):
+                    if field in controls:
+                        report.setdefault(field, controls[field])
+            spent += (report.get("cost") or {}).get("total_usd") or 0
+            write_json(folder / "active_case_snapshot.json",
+                       sanitized({"case_id": case["id"], "status": "result_received", "report": report}))
+            reports[index] = store_attempt(folder, sanitized(report), previous)
+            journal("running")
+            if report.get("error_code") == 429:
+                batch_stop = "quota"
+            elif report["termination"] == "environment_error":
+                batch_stop = "environment_error"
+            elif stop.is_set():
+                batch_stop = "cancelled"
+            elif uses_model and max_total_cost_usd is not None and spent >= max_total_cost_usd:
+                batch_stop = "cost_limit"
+            summary = persist()
+            emit({"kind": "batch_progress", "index": index + 1, "total": len(cases), "case_id": case["id"],
+                  "preserved": False, "report": reports[index], "summary": summary})
+            if batch_stop:
+                break
+    finally:
+        if display is not None:
+            display.close()
     journal(batch_stop or "finished")
     summary = persist()
     result = {"folder": str(folder), "summary": summary, "reports": deepcopy(reports)}
