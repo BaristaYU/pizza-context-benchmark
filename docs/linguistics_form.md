@@ -84,13 +84,13 @@ python scripts/build_l_annotator.py --output dist/L_annotator_v3
 
 ```powershell
 $annotations = Get-ChildItem -LiteralPath data/english100/l_annotations -Filter 'L_결과_*.json' -File
-py scripts/compare_linguistics.py $annotations.FullName --output ../pizza-benchmark-results/l_review.md
+py scripts/compare_linguistics.py $annotations.FullName --output results/l_review.md
 ```
 
 `l-annotation-v2` 결과에는 주문 식별값이 없다. 작성할 때 실제로 사용한 ZIP, 압축을 푼 폴더 또는 `L_annotator.pyw`를 `--legacy-bundle`로 지정하면 그 배포본의 문항으로 동일성을 확인한다. 예전 `dist/L_annotator.zip`을 배포한 경우에는 다음 명령을 사용한다.
 
 ```powershell
-py scripts/compare_linguistics.py $annotations.FullName --legacy-bundle dist/L_annotator.zip --output ../pizza-benchmark-results/l_review.md
+py scripts/compare_linguistics.py $annotations.FullName --legacy-bundle dist/L_annotator.zip --output results/l_review.md
 ```
 
 보고서에는 단계별 완전 일치 비율, 선택지 차이, 단계별 이해 난이도 분포, ①에서 ②로 바뀐 난이도와 구조 난이도·이해 난이도의 교차표가 나온다. `--write-difficulty`를 붙이면 확인된 난이도를 `question.difficulty.lcs`에 저장한다. 같은 문항과 단계의 난이도가 서로 다르면 보고서에서 합의가 필요한 항목으로 확인하고, 그 라벨의 기존 저장값을 유지한다.
